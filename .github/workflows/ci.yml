@@ -23,33 +23,35 @@ jobs:
       db:
         image: postgres:16
         env:
-          POSTGRES_DB: authdock_test
+          POSTGRES_DB: authdock_tx_test
           # The container reads a fresh random value. Admin setup uses its local socket.
           POSTGRES_PASSWORD_FILE: /proc/sys/kernel/random/uuid
         ports:
           - 5432/tcp
         options: >-
-          --health-cmd "pg_isready -U postgres -d authdock_test"
+          --health-cmd "pg_isready -U postgres -d authdock_tx_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - name: Check migration and runtime connectivity in a disposable database
+      - name: Check migration, runtime connectivity and tenant transactions
         env:
           DB_CONTAINER: ${{ job.services.db.id }}
           DB_PORT: ${{ job.services.db.ports[5432] }}
-          DB_NAME: authdock_test
+          DB_NAME: authdock_tx_test
           AUTHDOCK_TEST_POSTGRES: '1'
+          AUTHDOCK_TEST_TENANT_TX: '1'
         shell: bash
         run: |
           admin=(docker exec -i "$DB_CONTAINER" psql -X -U postgres -d "$DB_NAME" -v ON_ERROR_STOP=1)
           "${admin[@]}" < db/migrations/001_approach_b.sql
           "${admin[@]}" < db/check.sql
           "${admin[@]}" < db/runtime.sql
+          "${admin[@]}" < db/test/tenant_transactions.sql
           DB_PASSWORD=$(openssl rand -hex 24)
           echo "::add-mask::$DB_PASSWORD"
           printf '%s\n%s\n' "$DB_PASSWORD" "$DB_PASSWORD" | "${admin[@]}" -c '\password authdock_runtime'
           export DB_PASSWORD
-          go test -count=1 -v ./internal/database
+          go test -count=1 -race -v ./internal/database
