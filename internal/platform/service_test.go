@@ -11,12 +11,12 @@ const testActor = "f0000000-0000-4000-8000-000000000001"
 
 type authorizerFunc func(context.Context) (Decision, error)
 
-func (f authorizerFunc) AuthorizeTenantCreation(ctx context.Context) (Decision, error) {
+func (f authorizerFunc) Authorize(ctx context.Context, _ Operation, _ string) (Decision, error) {
 	return f(ctx)
 }
 
 func approve(context.Context) (Decision, error) {
-	return Decision{testActor, "authdock-platform", true}, nil
+	return Decision{testActor, "authdock-platform", true, TenantCreate}, nil
 }
 
 type recordingWriter struct {
@@ -36,12 +36,13 @@ func TestPlatformAuthority(t *testing.T) {
 		decision Decision
 	}{
 		{"anonymous", Decision{}},
-		{"missing operator", Decision{"", "authdock-platform", true}},
-		{"zero operator", Decision{"00000000-0000-0000-0000-000000000000", "authdock-platform", true}},
-		{"invalid operator", Decision{"admin", "authdock-platform", true}},
-		{"tenant administrator", Decision{testActor, "authdock-api", true}},
-		{"application permission", Decision{testActor, "hotel-api", true}},
-		{"no grant", Decision{testActor, "authdock-platform", false}},
+		{"missing operator", Decision{"", "authdock-platform", true, TenantCreate}},
+		{"zero operator", Decision{"00000000-0000-0000-0000-000000000000", "authdock-platform", true, TenantCreate}},
+		{"invalid operator", Decision{"admin", "authdock-platform", true, TenantCreate}},
+		{"tenant administrator", Decision{testActor, "authdock-api", true, TenantCreate}},
+		{"application permission", Decision{testActor, "hotel-api", true, TenantCreate}},
+		{"no grant", Decision{testActor, "authdock-platform", false, TenantCreate}},
+		{"different operation", Decision{testActor, "authdock-platform", true, TenantRead}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			auth := authorizerFunc(func(context.Context) (Decision, error) { return tt.decision, nil })
@@ -64,7 +65,7 @@ func TestTenantInput(t *testing.T) {
 			t.Errorf("slug %q got %v", value, err)
 		}
 	}
-	for _, value := range []string{"", "  ", "\u2003", "bad\x00", "a\nb", "\xff", strings.Repeat("界", 101)} {
+	for _, value := range []string{"", "  ", "\u2003", "\u00a0\u3000", "bad\x00", "a\nb", "x\u009fy", "\xff", strings.Repeat("界", 101)} {
 		if _, err := s.CreateTenant(t.Context(), TenantInput{"ab", value}); !errors.Is(err, ErrInvalidName) {
 			t.Errorf("name %q got %v", value, err)
 		}
@@ -72,7 +73,7 @@ func TestTenantInput(t *testing.T) {
 	if len(writer.calls) != 0 {
 		t.Fatal("invalid input reached the writer")
 	}
-	for _, in := range []TenantInput{{"ab", " X "}, {"a-", "  Test  Name  "}, {strings.Repeat("a", 63), strings.Repeat("界", 100)}} {
+	for _, in := range []TenantInput{{"ab", " X "}, {"a-", "  Test  Name  "}, {"ac", "\u3000Café 世界\u00a0"}, {strings.Repeat("a", 63), strings.Repeat("界", 100)}} {
 		got, err := s.CreateTenant(t.Context(), in)
 		in.Name = strings.TrimSpace(in.Name)
 		if err != nil || got != (Tenant{"cc000000-0000-4000-8000-000000000001", in.Slug, in.Name, "active"}) {

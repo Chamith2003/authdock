@@ -49,7 +49,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - name: Check migrations, isolation, authorization and tenant provisioning
+      - name: Check migrations, isolation, authorization and tenant lifecycle
         env:
           DB_CONTAINER: ${{ job.services.db.id }}
           DB_PORT: ${{ job.services.db.ports[5432] }}
@@ -58,11 +58,16 @@ jobs:
           AUTHDOCK_TEST_TENANT_TX: '1'
           AUTHDOCK_TEST_AUTHORIZATION: '1'
           AUTHDOCK_TEST_PROVISIONING: '1'
+          AUTHDOCK_TEST_LIFECYCLE: '1'
         shell: bash
         run: |
+          set -euo pipefail
+          for key in "${!PG@}"; do unset "$key"; done
           admin=(docker exec -i "$DB_CONTAINER" psql -X -U postgres -d "$DB_NAME" -v ON_ERROR_STOP=1)
           "${admin[@]}" < db/migrations/001_approach_b.sql
           "${admin[@]}" < db/migrations/002_tenant_provisioning.sql
+          "${admin[@]}" < db/migrations/003_tenant_lifecycle.sql
+          "${admin[@]}" < db/migrations/004_tenant_name_validation.sql
           "${admin[@]}" < db/check.sql
           "${admin[@]}" < db/runtime.sql
           "${admin[@]}" < db/test/tenant_transactions.sql
@@ -72,16 +77,56 @@ jobs:
           "${admin[@]}" < db/platform_roles.sql
           "${admin[@]}" < db/provisioning.sql
           "${admin[@]}" < db/test/provisioning.sql
+          "${admin[@]}" < db/lifecycle_roles.sql
+          "${admin[@]}" < db/lifecycle.sql
+          "${admin[@]}" < db/test/lifecycle.sql
+          AUTHDOCK_TEST_RUN_ID=$(cat /proc/sys/kernel/random/uuid)
+          # The administrator connects over the container socket. Go uses
+          # the randomly published host port and checks the same marker.
+          docker cp db/test "$DB_CONTAINER:/tmp/authdock-tests"
+          admin+=(-v expected_host=socket -v expected_port=5432 -v run_id="$AUTHDOCK_TEST_RUN_ID")
+          AUTHDOCK_TEST_INSTANCE_ID=$("${admin[@]}" -qAt -f /tmp/authdock-tests/mark_disposable.sql)
+          export AUTHDOCK_TEST_RUN_ID AUTHDOCK_TEST_INSTANCE_ID AUTHDOCK_TEST_CONTAINER=1
+          admin+=(-v instance_id="$AUTHDOCK_TEST_INSTANCE_ID")
+          "${admin[@]}" -f /tmp/authdock-tests/preflight.sql
           DB_PASSWORD=$(openssl rand -hex 24)
           echo "::add-mask::$DB_PASSWORD"
           printf '%s\n%s\n' "$DB_PASSWORD" "$DB_PASSWORD" | "${admin[@]}" -c '\password authdock_runtime'
-          export DB_PASSWORD
           AUTHDOCK_TEST_PROVISIONER_PASSWORD=$(openssl rand -hex 24)
           echo "::add-mask::$AUTHDOCK_TEST_PROVISIONER_PASSWORD"
           printf '%s\n%s\n' "$AUTHDOCK_TEST_PROVISIONER_PASSWORD" "$AUTHDOCK_TEST_PROVISIONER_PASSWORD" | "${admin[@]}" -c '\password authdock_test_provisioner'
-          export AUTHDOCK_TEST_PROVISIONER_PASSWORD
-          go test -count=1 -race -cover -v ./internal/database
+          AUTHDOCK_TEST_LIFECYCLE_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$AUTHDOCK_TEST_LIFECYCLE_PASSWORD"
+          printf '%s\n%s\n' "$AUTHDOCK_TEST_LIFECYCLE_PASSWORD" "$AUTHDOCK_TEST_LIFECYCLE_PASSWORD" | "${admin[@]}" -c '\password authdock_test_lifecycle'
+          results="$RUNNER_TEMP/database-tests.log"
+          require_passes() {
+            if grep -q -- '--- SKIP:' "$results"; then exit 1; fi
+            for name in "$@"; do
+              grep -q "^[[:space:]]*--- PASS: Test$name " "$results" || exit 1
+            done
+          }
+          database_tests() (
+            export DB_PASSWORD AUTHDOCK_TEST_PROVISIONER_PASSWORD AUTHDOCK_TEST_LIFECYCLE_PASSWORD
+            go test -count=1 -race -cover -v "$@" ./internal/database
+          )
+          database_tests -run '^TestLifecycleDestination$' | tee "$results"
+          require_passes LifecycleDestination
+          "${admin[@]}" -f /tmp/authdock-tests/lifecycle_fixture.sql
+          database_tests | tee "$results"
+          require_passes PostgresConnectivity TenantTransactions ApplicationRepository Authorization Provisioning \
+            LifecycleDestination Lifecycle Lifecycle/serialized_transitions LifecycleRevocation
+          restore_grant() { "${admin[@]}" -v grant_step=restore -f /tmp/authdock-tests/lifecycle_grant.sql; }
+          trap restore_grant EXIT
+          "${admin[@]}" -v grant_step=revoke -f /tmp/authdock-tests/lifecycle_grant.sql
+          (export DB_PASSWORD AUTHDOCK_TEST_LIFECYCLE_PASSWORD AUTHDOCK_TEST_LIFECYCLE=revoked
+           go test -count=1 -race -v -run '^TestLifecycleRevocation$' ./internal/database) | tee "$results"
+          require_passes LifecycleRevocation
+          restore_grant
+          trap - EXIT
           "${admin[@]}" < db/test/verify_provisioning.sql
+          "${admin[@]}" < db/test/verify_lifecycle.sql
           # Only the disposable cluster administrator can remove a role grant.
+          trap '"${admin[@]}" < db/test/authorization.sql' EXIT
           "${admin[@]}" -v revoke_cancel=1 < db/test/authorization.sql
-          AUTHDOCK_TEST_AUTHORIZATION=revoked go test -count=1 -race -v -run '^TestAuthorization$' ./internal/database
+          DB_PASSWORD="$DB_PASSWORD" AUTHDOCK_TEST_AUTHORIZATION=revoked go test -count=1 -race -v -run '^TestAuthorization$' ./internal/database | tee "$results"
+          require_passes Authorization

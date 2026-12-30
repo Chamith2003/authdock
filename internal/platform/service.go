@@ -1,4 +1,4 @@
-// Package platform handles operator actions outside any existing tenant.
+// Package platform handles operator actions independently of tenant membership.
 package platform
 
 import (
@@ -11,12 +11,22 @@ import (
 )
 
 var (
-	ErrDenied        = errors.New("platform tenant creation denied")
+	ErrDenied        = errors.New("platform operation denied")
 	ErrAuthorization = errors.New("platform authorization unavailable")
 	ErrInvalidSlug   = errors.New("tenant slug must match ^[a-z][a-z0-9-]{1,62}$")
 	ErrInvalidName   = errors.New("tenant name must contain 1-100 characters without control characters")
 	ErrSlugTaken     = errors.New("tenant slug already exists")
 	ErrProvisioning  = errors.New("tenant creation could not be confirmed")
+)
+
+type Operation string
+
+const (
+	TenantCreate     Operation = "tenant:create"
+	TenantRead       Operation = "tenant:read"
+	TenantUpdate     Operation = "tenant:update"
+	TenantSuspend    Operation = "tenant:suspend"
+	TenantReactivate Operation = "tenant:reactivate"
 )
 
 // Decision must come from a trusted platform identity and live permission
@@ -25,10 +35,13 @@ type Decision struct {
 	OperatorID string
 	Audience   string
 	Allowed    bool
+	Operation  Operation
 }
 
 type Authorizer interface {
-	AuthorizeTenantCreation(context.Context) (Decision, error)
+	// The target is a resource selector, never proof of authority. Only
+	// creation has no target. Check the requested operation every time.
+	Authorize(ctx context.Context, operation Operation, targetID string) (Decision, error)
 }
 
 type TenantInput struct {
@@ -64,45 +77,64 @@ func NewService(auth Authorizer, writer TenantWriter) *Service {
 }
 
 var (
-	operatorID = regexp.MustCompile("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
-	slug       = regexp.MustCompile("^[a-z][a-z0-9-]{1,62}$")
+	uuid = regexp.MustCompile("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+	slug = regexp.MustCompile("^[a-z][a-z0-9-]{1,62}$")
 )
+
+func validUUID(id string) bool {
+	return uuid.MatchString(id) && id != "00000000-0000-0000-0000-000000000000"
+}
+
+func authorize(ctx context.Context, auth Authorizer, op Operation, target string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if auth == nil {
+		return "", ErrDenied
+	}
+	d, err := auth.Authorize(ctx, op, target)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil {
+		return "", ErrAuthorization
+	}
+	if !d.Allowed || d.Operation != op || d.Audience != "authdock-platform" || !validUUID(d.OperatorID) {
+		return "", ErrDenied
+	}
+	return d.OperatorID, nil
+}
+
+func normalizeName(name string) (string, error) {
+	if !utf8.ValidString(name) || utf8.RuneCountInString(name) > 100 ||
+		strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return "", ErrInvalidName
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", ErrInvalidName
+	}
+	return name, nil
+}
 
 // CreateTenant requires a fresh platform decision on each call. Supply a
 // deadline on ctx and never derive authorization from the creation payload.
 func (s *Service) CreateTenant(ctx context.Context, in TenantInput) (Tenant, error) {
-	if err := ctx.Err(); err != nil {
-		return Tenant{}, err
-	}
-	if s.auth == nil {
-		return Tenant{}, ErrDenied
-	}
-	d, err := s.auth.AuthorizeTenantCreation(ctx)
-	if ctx.Err() != nil {
-		return Tenant{}, ctx.Err()
-	}
+	actor, err := authorize(ctx, s.auth, TenantCreate, "")
 	if err != nil {
-		return Tenant{}, ErrAuthorization
-	}
-	if !d.Allowed || d.Audience != "authdock-platform" || !operatorID.MatchString(d.OperatorID) ||
-		d.OperatorID == "00000000-0000-0000-0000-000000000000" {
-		return Tenant{}, ErrDenied
+		return Tenant{}, err
 	}
 	if !slug.MatchString(in.Slug) {
 		return Tenant{}, ErrInvalidSlug
 	}
-	if !utf8.ValidString(in.Name) || utf8.RuneCountInString(in.Name) > 100 ||
-		strings.IndexFunc(in.Name, unicode.IsControl) >= 0 {
-		return Tenant{}, ErrInvalidName
-	}
-	in.Name = strings.TrimSpace(in.Name)
-	if in.Name == "" {
-		return Tenant{}, ErrInvalidName
+	in.Name, err = normalizeName(in.Name)
+	if err != nil {
+		return Tenant{}, err
 	}
 	if s.writer == nil {
 		return Tenant{}, ErrProvisioning
 	}
-	id, err := s.writer.InsertTenant(ctx, Creation{operatorID: d.OperatorID, input: in})
+	id, err := s.writer.InsertTenant(ctx, Creation{operatorID: actor, input: in})
 	if err != nil {
 		return Tenant{}, err
 	}

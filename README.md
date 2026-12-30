@@ -233,11 +233,45 @@ The function starts with invoker rights and PUBLIC execution revoked. Only after
 
 The database enforces the write boundary. Anyone holding the execute credential can assert an operator UUID directly, so protect that credential separately and keep it out of the HTTP process. Production authentication and operator registry integration remain future work. Follow the [Windows provisioning checks](docs/TESTING.md#tenant-provisioning-on-windows-11) to exercise the service in a disposable environment.
 
+## Internal tenant lifecycle (M5.2)
+
+The [lifecycle service](internal/platform/lifecycle.go) manages a single existing directory by UUID. The [creation service](internal/platform/service.go) and lifecycle service use the same injected `Authorizer`. Each call requests a specific operation and target. Creation has no target. The decision must explicitly allow the requested operation, match the `authdock-platform` audience and identify a nonzero operator UUID. Only tests supply decisions. A tenant administrator or application permission cannot establish platform authority.
+
+| Method | Required operation | Result | Platform audit on change |
+|---|---|---|---|
+| `CreateTenant` | `tenant:create` | New active directory | `tenant.created` |
+| `GetTenant` | `tenant:read` | ID, slug, display name and status in either state | None |
+| `UpdateTenantName` | `tenant:update` | Replace the display name in either state | `tenant.updated` |
+| `SuspendTenant` | `tenant:suspend` | Active → suspended | `tenant.suspended` |
+| `ReactivateTenant` | `tenant:reactivate` | Suspended → active | `tenant.reactivated` |
+
+The UUID must be nonzero and hyphenated. The service normalizes its hexadecimal digits to lowercase. It validates names with the same rules as creation. Only the name update accepts a replacement field. No operation accepts a new slug, ID or creation timestamp. A private-field `LifecycleRequest` carries the authorized actor, operation and target to the adapter.
+
+[Migration 004](db/migrations/004_tenant_name_validation.sql) adds a shared tenant name constraint for creation, rename and direct writes. On UTF8 databases it rejects whitespace-only names and Unicode control characters (C0, DEL and C1). PostgreSQL text already excludes NUL. The constraint uses explicit code points and the C collation to avoid locale-dependent character classes. The original 1–100 character limit still applies. Go checks length before trimming outer Unicode whitespace. SQL accepts surrounding spaces on otherwise valid names and preserves them. Neither layer normalizes Unicode or counts grapheme clusters. Existing rows must satisfy the new constraint before the migration commits.
+
+The three mutations return `(changed, error)`. A committed change returns `true, nil`. An already-suspended or already-active target for the corresponding operation, or the same trimmed name, returns `false, nil`. No-op calls produce no success event. A denial returns `ErrDenied`, invalid input gives `ErrInvalidTenantID` or `ErrInvalidName`, and an authorized lookup or change of an absent tenant gives `ErrTenantNotFound`. An unavailable authorizer, a database error or cancellation fails the operation. Never infer success from an error or automatically retry a write after a lost commit acknowledgement. Reconcile the target and its audit trail through trusted administration first.
+
+### How the transaction works
+
+1. The [repository](internal/database/lifecycle.go) uses `runTransaction` and passes its transaction-bound handle to [sqlc](db/queries/lifecycle.sql). The two database functions set the target UUID locally, use explicit ID filters and restore the previous setting on exit. All existing tenant RLS policies remain forced.
+2. [Migration 003](db/migrations/003_tenant_lifecycle.sql) uses [FOR NO KEY UPDATE](https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-ROWS) for a change. A second writer waits for the row and compares the latest committed values under READ COMMITTED. This distinguishes a missing tenant from a no-op without a second lookup. Different tenants can change independently. Concurrent renames use the last serialized name. A simultaneous rename and suspension retain both changes.
+3. A fixed SQL branch updates only the chosen column. Each change appends an actor UUID, tenant UUID, action and database timestamp in the same transaction. Failure of either write aborts both. Cancellation is checked before commit and cleanup has its own deadline. The migration replaces 002's unique tenant/action constraint with a [partial unique index](https://www.postgresql.org/docs/16/indexes-partial.html) for creation only. Multiple complete suspension/reactivation cycles and renames can now be audited.
+
+### Authority and limitations
+
+The [new roles](db/lifecycle_roles.sql) and [database grants](db/lifecycle.sql) separate creation from lifecycle access. `authdock_lifecycle_owner` is a restricted non-login function owner with SELECT on four tenant columns, UPDATE on name and status, and INSERT on four audit columns. `authdock_lifecycle` is a non-login group with schema usage and execution on the two lifecycle functions. Neither the runtime login nor the M5.1 provisioner receives these grants. PUBLIC execution is revoked in 003. The administrator enables definer rights only after ownership transfer and revocation of temporary schema CREATE. Both functions fix their search path to `pg_catalog, pg_temp`. No production login is installed.
+
+The database credential can call both functions for a chosen UUID and assert the audit actor. The future trusted adapter must authenticate operators and check their exact permissions and target. Keep execute credentials outside the HTTP process. Restrict database logs because PostgreSQL error details may include row identifiers even when Go returns sanitized errors.
+
+**Suspension affects fresh M4 decisions.** The existing [grant query](db/queries/authorization.sql) and access service recheck tenant status. After suspension commits, a fresh decision denies the member. Reactivation rechecks the account, application, membership and remaining grants. It never repairs revoked permissions or changes those records. An earlier principal or in-flight snapshot can still carry the old permissions. There is no token invalidation, session revocation or tenant-side audit integration here. The planned OpenAPI status operation includes additional responsibilities and remains disabled. No list, rename or administrative route is exposed.
+
+Follow the [Windows upgrade and verification steps](docs/TESTING.md#tenant-lifecycle-on-windows-11) on the disposable database. If 003 is already installed, apply only 004 and explicitly register the test database once. Keep the returned instance UUID for `run_lifecycle.ps1 -InstanceId`. The runner verifies the administrator endpoint and all three restricted logins before seeding any records. Each run uses isolated baseline, concurrency and revocation tenants with 7, 12 and 2 lifecycle events respectively. M5.1 checks three separate creation events.
+
 ## What works
 
 - The [policy demo](internal/access/policy_test.go) uses trusted fixtures. The Go API uses PostgreSQL only for readiness.
 - [OpenAPI](api/authdock.openapi.yaml) and the [route index](docs/ROUTES.md) cover the two probes and 32 planned operations. The [original guide](docs/AuthDock_Approach_B.pdf) describes the earlier starter and long-term design.
-- PostgreSQL integration tests cover tenant transactions, application metadata, permission resolution and internal tenant creation. Authentication, management endpoints, cloud resources and deployment remain future work.
+- PostgreSQL integration tests cover tenant transactions, application metadata, permission resolution, creation and internal lifecycle operations. Authentication, management endpoints, cloud resources and deployment remain future work.
 
 ## Design invariants
 

@@ -55,7 +55,7 @@ func provisioningError(err error) error {
 			return platform.ErrSlugTaken
 		case pg.Code == "23514" && pg.ConstraintName == "tenants_slug_check":
 			return platform.ErrInvalidSlug
-		case pg.Code == "23514" && pg.ConstraintName == "tenants_name_check":
+		case pg.Code == "23514" && (pg.ConstraintName == "tenants_name_check" || pg.ConstraintName == "tenants_name_content_check"):
 			return platform.ErrInvalidName
 		}
 	}

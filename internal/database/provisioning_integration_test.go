@@ -24,8 +24,9 @@ const (
 	rejectedAudit testOperator = "f0000000-0000-4000-8000-000000000002"
 )
 
-func (o testOperator) AuthorizeTenantCreation(context.Context) (platform.Decision, error) {
-	return platform.Decision{OperatorID: string(o), Audience: "authdock-platform", Allowed: true}, nil
+func (o testOperator) Authorize(_ context.Context, op platform.Operation, target string) (platform.Decision, error) {
+	return platform.Decision{OperatorID: string(o), Audience: "authdock-platform", Operation: platform.TenantCreate,
+		Allowed: op == platform.TenantCreate && target == ""}, nil
 }
 
 // Only the disposable fixture has a platform login. Never use the runtime
@@ -74,8 +75,15 @@ func TestProvisioning(t *testing.T) {
 	checkProvisioningPrivileges(t, ctx, pool, runtime)
 	repo := NewProvisioningRepository(pool)
 	service := platform.NewService(creator, repo)
+	run := os.Getenv("AUTHDOCK_TEST_RUN_ID")
+	if run == "" {
+		run = strings.ToLower(rand.Text())
+	} else if id, err := ParseTenantID(run); err != nil || id.String() != run {
+		t.Fatal("use a fresh canonical UUID for AUTHDOCK_TEST_RUN_ID")
+	}
+	t.Logf("provisioning run_id=%s", run)
 	input := func(kind string) platform.TenantInput {
-		return platform.TenantInput{Slug: "m51-" + kind + "-" + strings.ToLower(rand.Text()), Name: " Test Directory "}
+		return platform.TenantInput{Slug: "m51-" + kind + "-" + run, Name: " Test Directory "}
 	}
 
 	t.Run("commit, RLS and duplicate", func(t *testing.T) {
@@ -162,6 +170,16 @@ func TestProvisioning(t *testing.T) {
 			_, err := dbgen.New(pool).CreateTenant(ctx, dbgen.CreateTenantParams{OperatorID: actor, Slug: tt.slug, Name: tt.name})
 			if provisioningError(err) != tt.want {
 				t.Fatalf("expected %v from database", tt.want)
+			}
+		}
+		if os.Getenv("AUTHDOCK_TEST_LIFECYCLE") == "1" {
+			for _, name := range invalidDatabaseNames {
+				_, err := dbgen.New(pool).CreateTenant(ctx, dbgen.CreateTenantParams{
+					OperatorID: actor, Slug: input("invalid").Slug, Name: name,
+				})
+				if provisioningError(err) != platform.ErrInvalidName {
+					t.Fatal("database accepted invalid tenant name or returned wrong error")
+				}
 			}
 		}
 	})

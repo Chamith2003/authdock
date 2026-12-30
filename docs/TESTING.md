@@ -11,6 +11,7 @@ The policy demo, HTTP tests and SQL checks can run independently. The Go connect
 | AUTHDOCK_TEST_TENANT_TX=1 with TestApplicationRepository | Generated pgx queries on one reused connection, isolation and rollback | Requires the additional column grants below |
 | AUTHDOCK_TEST_AUTHORIZATION=1 or revoked with TestAuthorization | Tenant and application isolation, effective grants, revocation, RLS and role restrictions | Requires the corresponding fixture state |
 | AUTHDOCK_TEST_PROVISIONING=1 with TestProvisioning and db/test/verify_provisioning.sql | Restricted creation, slug conflicts, rollback, deadlines, actor and timestamp | Test-only operator decisions and a separate disposable login |
+| run_lifecycle.ps1 with a registered instance UUID | TestLifecycleDestination, TestLifecycle and both TestLifecycleRevocation phases, fresh M4 decisions, locking, rollback and audit counts | Requires 004 and explicit disposable registration |
 | sqlc compile and sqlc diff | Query analysis against the migration and generated file consistency | No live database or privilege check |
 | go run ./cmd/demo | 12 expected decisions | Synthetic, trusted inputs |
 | db/check.sql | Two tenant contexts on one connection, scoped reads and writes, no context, cross-app assignment, suspension and duplicate email | No live Go connection pool |
@@ -201,7 +202,7 @@ go test -count=1 -v -cover ./...
 go run ./cmd/demo
 ```
 
-Without opt-in flags, expect five skipped live tests and 12/12 demo checks. Platform unit tests use injected decisions. They cover audience confusion, a missing or malformed operator, absent permission, an unavailable authorizer, input boundaries, normalization and cancellation. The route test expects HTTP 404 for `POST /v1/tenants`.
+Without opt-in flags, expect eight skipped live tests and 12/12 demo checks. Platform unit tests use injected decisions. They cover audience confusion, a missing or malformed operator, absent permission, an unavailable authorizer, input boundaries, normalization and cancellation. The route test expects HTTP 404 for `POST /v1/tenants`.
 
 ### 2. Apply the upgrade once
 
@@ -236,21 +237,24 @@ $env:AUTHDOCK_TEST_POSTGRES = '1'
 $env:AUTHDOCK_TEST_TENANT_TX = '1'
 $env:AUTHDOCK_TEST_AUTHORIZATION = '1'
 $env:AUTHDOCK_TEST_PROVISIONING = '1'
+$runID = [guid]::NewGuid().ToString()
+$env:AUTHDOCK_TEST_RUN_ID = $runID
 try {
     go test -count=1 -v -race -ldflags=-linkmode=external -cover ./...
     if ($LASTEXITCODE) { throw 'Full race suite failed' }
+    Remove-Item Env:AUTHDOCK_TEST_RUN_ID
     go test -count=3 -v -run '^TestProvisioning$' ./internal/database
     if ($LASTEXITCODE) { throw 'Repeated provisioning tests failed' }
     go test -count=1 '-coverpkg=./internal/database/internal/dbgen' ./internal/database
     if ($LASTEXITCODE) { throw 'Generated query coverage failed' }
 } finally {
-    Remove-Item Env:DB_PASSWORD, Env:AUTHDOCK_TEST_PROVISIONER_PASSWORD, Env:AUTHDOCK_TEST_POSTGRES, Env:AUTHDOCK_TEST_TENANT_TX, Env:AUTHDOCK_TEST_AUTHORIZATION, Env:AUTHDOCK_TEST_PROVISIONING, Env:DB_NAME
+    Remove-Item Env:DB_PASSWORD, Env:AUTHDOCK_TEST_PROVISIONER_PASSWORD, Env:AUTHDOCK_TEST_POSTGRES, Env:AUTHDOCK_TEST_TENANT_TX, Env:AUTHDOCK_TEST_AUTHORIZATION, Env:AUTHDOCK_TEST_PROVISIONING, Env:DB_NAME, Env:AUTHDOCK_TEST_RUN_ID -ErrorAction SilentlyContinue
 }
-psql @adminArgs -f db/test/verify_provisioning.sql
+psql @adminArgs -v "run_id=$runID" -f db/test/verify_provisioning.sql
 if ($LASTEXITCODE) { throw 'Committed state or audit verification failed' }
 ```
 
-Expect all five PostgreSQL tests to run. Eight calls contest one slug, with one success and seven conflicts. An audit constraint rejects the first attempt at the retry slug. The next call with a different operator must succeed. A held unique index entry makes another request time out. The [administrator check](../db/test/verify_provisioning.sql) verifies persisted state after Go exits, including the absence of timed-out tenants. CI also reruns the M4 authorization check after revocation.
+Expect the five M1–M5.1 PostgreSQL tests to run. The three lifecycle checks skip until the M5.2 setup below. The administrator check requires the run ID of the first execution. The repeats generate fresh suffixes internally. Eight calls contest one slug, with one success and seven conflicts. An audit constraint rejects the first attempt at the retry slug. The next call with a different operator must succeed. A held unique index entry makes another request time out. The [administrator check](../db/test/verify_provisioning.sql) verifies persisted state after Go exits, including the absence of timed-out tenants. CI also reruns the M4 authorization check after revocation.
 
 ### 4. Inspect results and privileges manually
 
@@ -280,6 +284,134 @@ WHERE rolname IN ('authdock_runtime', 'authdock_tenant_creator',
 Each full provisioning run adds three active tenants (`ok`, `race`, `retry`) with one `tenant.created` event each. The actor UUID ends in `0001`. No role listed should have superuser or RLS bypass. Only the NOLOGIN function owner has direct tenant insert rights. The runtime has neither execution nor insert rights. The owner, execute group and test login can execute the function.
 
 With the normal API running against `authdock_dev`, run `curl.exe -i -X POST http://127.0.0.1:8080/v1/tenants` and expect 404. Only the probes run. The internal service has no public operator authentication flow.
+
+## Tenant lifecycle on Windows 11
+
+Use the repository root in PowerShell and the dedicated local cluster with disposable `authdock_tx_test` data. Do not apply test fixtures or migrations to `authdock_dev`. PostgreSQL roles are cluster-wide. Never install these test logins on a cluster with real platform grants.
+
+### 1. Identify the disposable database before installation
+
+Open a fresh PowerShell window in the repository root. Use your dedicated loopback cluster. Compare the data directory and port with the cluster you created. An administrator can also compare the system identifier with `pg_controldata`. Stop on any mismatch. The administrator must explicitly register a known disposable instance.
+
+```powershell
+$env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
+Get-ChildItem Env: | Where-Object { $_.Name -like 'PG*' } | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
+$port = 55432
+$adminArgs = @('-X','-d',"host=127.0.0.1 hostaddr=127.0.0.1 port=$port dbname=authdock_tx_test user=postgres connect_timeout=5",
+    '-v','ON_ERROR_STOP=1','-v',"expected_port=$port",'-v','expected_host=127.0.0.1')
+psql @adminArgs -c "SELECT current_database(), inet_server_addr(), inet_server_port(), current_setting('data_directory'), system_identifier FROM pg_control_system()" -c "SELECT to_regclass('platform.one_creation_per_tenant') AS migration_003, EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.tenants'::regclass AND conname='tenants_name_content_check' AND convalidated) AS migration_004, to_regclass('authdock_test.instance') AS marker"
+if ($LASTEXITCODE) { throw 'Inspect the disposable database before proceeding' }
+```
+
+**Existing M5.2 database** — if 003 and the lifecycle login are already installed, skip the M5.1 block. Keep all existing test passwords and fixtures. Apply 004 once if the constraint is missing, then register the disposable database once if the marker is absent. Each file has its own transaction. Resume at the first unapplied step after a failure.
+
+**Fresh database or M5.1 upgrade** — for a fresh database follow the README cluster setup, the tenant transaction and application grant instructions above, authorization through step 2 and tenant provisioning through step 2. Return here and re-create `$adminArgs` as shown above. For an M5.1 database start with these commands if 003 and the lifecycle role setup are absent. Restore the M4 cancellation grant first if you removed it manually.
+
+```powershell
+psql @adminArgs -f db/migrations/003_tenant_lifecycle.sql -f db/check.sql
+if ($LASTEXITCODE) { throw 'Migration 003 or isolation check failed' }
+psql @adminArgs -f db/lifecycle_roles.sql -f db/lifecycle.sql -f db/test/lifecycle.sql
+if ($LASTEXITCODE) { throw 'Lifecycle role or grant setup failed' }
+psql @adminArgs -c '\password authdock_test_lifecycle'
+if ($LASTEXITCODE) { throw 'Check the lifecycle test password' }
+```
+
+**Apply 004 once** on the verified UTF8 database. It validates all existing names in a single transaction. Schedule the table scan and lock when other writers are idle. A validation failure leaves the original rows and schema intact. Review the affected records privately, correct only approved data and rerun 004. Never edit 001–003 in place.
+
+```powershell
+psql @adminArgs -f db/migrations/004_tenant_name_validation.sql
+if ($LASTEXITCODE) { throw 'Migration 004 failed. Review existing tenant names before retrying.' }
+```
+
+**Register once** after verifying the cluster, database, permissions and migration. This is an explicit opt-in. The normal runner never creates a marker. Save the instance UUID printed after commit separately from the per-execution run ID. When a marker exists, skip registration. Recover its UUID only from the previously verified database using `psql @adminArgs -Atc 'SELECT id FROM authdock_test.instance'`.
+
+```powershell
+psql @adminArgs -f db/test/mark_disposable.sql
+if ($LASTEXITCODE) { throw 'Disposable instance registration failed' }
+```
+
+### 2. Repeatable verification
+
+Use a new PowerShell window without integration flags. Install [sqlc v1.32.0](../README.md#6-install-sqlc-on-windows-11-x64) and a supported C compiler for Windows race detection. Use a child process because the runner clears inherited PostgreSQL, database and test environment variables.
+
+```powershell
+$env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
+$instance = [guid]::Parse((Read-Host 'Registered disposable instance UUID'))
+$sqlc = ".\bin\sqlc-$((Get-Content -Raw .sqlc-version).Trim())\sqlc.exe"
+& $sqlc compile
+if ($LASTEXITCODE) { throw 'SQL compilation failed' }
+& $sqlc diff
+if ($LASTEXITCODE) { throw 'Generated files differ' }
+$unformatted = gofmt -l cmd internal
+if ($LASTEXITCODE -or $unformatted) { throw "Check formatting $unformatted" }
+go mod verify
+if ($LASTEXITCODE) { throw 'Module verification failed' }
+go vet ./...
+if ($LASTEXITCODE) { throw 'Static analysis failed' }
+go build ./...
+if ($LASTEXITCODE) { throw 'Build failed' }
+go test -count=1 -race '-ldflags=-linkmode=external' -cover ./...
+if ($LASTEXITCODE) { throw 'Offline tests failed' }
+go run ./cmd/demo
+if ($LASTEXITCODE) { throw 'Authorization demo failed' }
+powershell.exe -NoProfile -File .\db\test\run_lifecycle.ps1 -Port 55432 -InstanceId $instance
+if ($LASTEXITCODE) { throw 'Full verification failed' }
+go tool cover '-func=coverage.out'
+if ($LASTEXITCODE) { throw 'Coverage report failed' }
+powershell.exe -NoProfile -File .\db\test\run_lifecycle.ps1 -Port 55432 -InstanceId $instance -GeneratedCoverage
+if ($LASTEXITCODE) { throw 'Generated query coverage failed' }
+```
+
+Enter three distinct restricted passwords in prompt order (runtime, provisioner, lifecycle), followed by the administrator password. The runner validates the inputs, checks the administrator destination in a read-only transaction and verifies all three restricted SCRAM connections against the same instance. It pins both libpq host parameters to IPv4 loopback and clears inherited settings including PGHOSTADDR, PGHOST, PGSERVICE, PGSERVICEFILE, PGOPTIONS, PGPASSFILE and PGPASSWORD. Only psql receives the administrator password. Restricted passwords are scoped to the database test commands and removed in finally blocks. Keep the machine trusted because environment variables can be visible to other processes with sufficient privileges.
+
+The [runner](../db/test/run_lifecycle.ps1) checks eight top-level database tests and the serialized transitions subtest, repeats the revocation check after the independent administrator commit, and requires two SQL PASS notices and a verified run ID. The first execution writes the ignored database profile `coverage.out`. Generated coverage uses a fresh fixture and leaves that profile intact. Repeat the runner for additional verification. Reusing a run ID would reuse mutated fixtures.
+
+CI registers only its newly created service. Its administrator uses the container socket and the Go tests connect using the published host port. They verify the same UUID and the internal server port 5432. The Windows runner always requires a local TCP marker.
+
+### 3. Manual verification
+
+In the window with the verified `$adminArgs` from step 1, enter one verified run ID. Repeat both audit checks and inspect the fixture tenants.
+
+```powershell
+$runID = [guid]::Parse((Read-Host 'Verified run ID')).ToString()
+psql @adminArgs -v "run_id=$runID" -f db/test/verify_provisioning.sql -f db/test/verify_lifecycle.sql
+if ($LASTEXITCODE) { throw 'Check the run ID and fixture state' }
+psql @adminArgs -v "run_id=$runID"
+```
+
+```sql
+SELECT t.slug, t.name, t.status, e.action, count(*)
+FROM authdock_test.runs r
+JOIN public.tenants t ON t.id IN (r.id, r.race_id, r.revoke_id)
+JOIN platform.audit_events e ON e.tenant_id=t.id
+WHERE r.id=:'run_id'::uuid GROUP BY t.slug, t.name, t.status, e.action ORDER BY t.slug, e.action;
+SELECT rolname,
+       has_function_privilege(oid,'platform.get_tenant(uuid)','EXECUTE') AS can_read,
+       has_function_privilege(oid,'platform.change_tenant(uuid,uuid,text,text)','EXECUTE') AS can_change,
+       has_any_column_privilege(oid,'public.tenants','UPDATE') AS direct_update
+FROM pg_roles WHERE rolname IN ('authdock_runtime','authdock_test_provisioner','authdock_test_lifecycle');
+\q
+```
+
+Only the lifecycle test login can execute these functions among the three logins. None has direct tenant UPDATE. All three fixture tenants finish active. Their administrator seed inserts produce no platform creation events.
+
+| Current run tenant | Updates | Suspensions | Reactivations | Total |
+|---|---:|---:|---:|---:|
+| Baseline (Concurrent) | 3 | 2 | 2 | 7 |
+| Race | 0 | 6 | 6 | 12 |
+| Revocation | 0 | 1 | 1 | 2 |
+| Lifecycle total | 3 | 9 | 9 | 21 |
+
+M5.1 separately checks three successful creation events. The [baseline test](../internal/database/lifecycle_integration_test.go) checks connection reuse, rollback, same-name no-ops, simultaneous rename and suspension, disabled accounts and memberships, and the unrelated M4 tenant. The [additional scenarios](../internal/database/lifecycle_scenarios_test.go) use PostgreSQL's blocker information to prove a second writer is waiting before releasing the first. Each of three rounds covers both lock orders and eight simultaneous reactivations with one change. The audit verifier checks each round's actor and actions.
+
+The revocation tenant starts with a committed export grant. Go verifies access and suspends the tenant. The administrator removes only that grant in a separate transaction. A second Go process reactivates the tenant and requires an eligible member with zero permissions and denied export access. The administrator restores the test grant after this assertion, including on ordinary failures.
+
+### 4. Troubleshooting and limits
+
+- A missing marker, wrong instance ID, invalid credential, missing migration or failed connection must stop before seeding. Check the port, cluster, registered UUID and role passwords. Use the administrator's `\password` command only for a role whose password needs changing.
+- Later failures can leave isolated rows for inspection. Use a fresh run ID for retries. After an abrupt interruption during revocation, restore that run's grant with the verified `$adminArgs`, registered `$instance` and interrupted `$runID` using `psql @adminArgs -v "instance_id=$instance" -v "run_id=$runID" -v grant_step=restore -f db/test/lifecycle_grant.sql`. The restoration is idempotent. CI restores the independent M4 cancellation fixture separately.
+- A missing PASS, skipped integration test or missing event fails the runner. Offline tests intentionally skip eight live checks. Keep the administrator out of application tests. Server logs can contain synthetic identifiers from intentionally rejected writes.
+- These checks cover fresh authorization decisions. Previously resolved principals, tokens and sessions remain outside the check. A lost commit acknowledgement requires trusted reconciliation before any retry. Never replay a write automatically.
 
 ## Before the first live demonstration
 
