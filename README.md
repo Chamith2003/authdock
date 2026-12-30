@@ -204,16 +204,45 @@ The optional [authorization grants](db/authorization_read.sql) give `authdock_ru
 
 For this milestone apply the grants only in the [disposable test database](docs/TESTING.md#authorization-on-windows-11). Only its administrator changes the authorization fixtures. No HTTP endpoint calls the service yet.
 
+## Internal tenant creation (M5.1)
+
+Tenant provisioning starts an independent directory. The [platform service](internal/platform/service.go) creates only the tenant and its success audit event. It gives the operator no tenant membership and creates no users, administrators, clients or invitations. **There is no production authorizer, operator login, command or HTTP route wired into AuthDock.** The planned `POST /v1/tenants` still has `x-implemented: false`. Its full contract includes `ownerEmail` and an invitation, so the internal creation input accepts only slug and name. Keep the API pointed at the ordinary runtime database.
+
+### Authority and lifecycle
+
+1. A trusted `platform.Authorizer` must supply a fresh decision for creation. The service requires an explicit allow, a nonzero UUID operator subject and the exact `authdock-platform` audience. A future adapter must authenticate that identity, verify operator entitlement and establish any business ownership checks. An audience string alone proves nothing. Only tests inject decisions today. Tenant administrators manage their own directory, and M4 permissions apply to one application. Neither grants platform privileges.
+2. Authorize before validation or database work. Slugs must already match `^[a-z][a-z0-9-]{1,62}$` exactly. Reject spaces and uppercase instead of silently renaming a directory. Repeated or trailing hyphens are valid under 001. Require valid UTF-8 names of at most 100 code points before trimming, reject control characters, trim surrounding Unicode whitespace and reject an empty result. Preserve case and interior spaces.
+3. The service binds the operator and validated input into a `Creation` with private fields. The [repository](internal/database/provisioning.go) opens an explicit pgx transaction on a separate pool and calls [one generated query](db/queries/provisioning.sql) on the transaction handle. No caller supplies a tenant ID, status or audit timestamp.
+4. [Migration 002](db/migrations/002_tenant_provisioning.sql) adds the private `platform` schema, `platform.audit_events` and `platform.create_tenant`. The function generates a UUID, binds it locally to satisfy the existing forced RLS insert check, inserts an active tenant, then writes `tenant.created` with its ID, operator UUID and database timestamp. The function restores the prior setting on exit. The platform actor has no tenant-local user foreign key. Tenant audit readers have no access to this schema.
+5. PostgreSQL enforces the existing globally unique slug, including during concurrent requests. Only a violation of `tenants_slug_key` maps to `platform.ErrSlugTaken`. Specific name and slug checks map to validation errors. An audit failure aborts the entire transaction. The [shared transaction helper](internal/database/transaction.go) checks cancellation before commit and bounds rollback independently of the caller. A canceled client can leave a statement running on the server, so an explicit commit matters even for a single function call.
+6. Return the tenant only after commit. Denial, an unavailable authorizer, invalid input, conflict and operational failure have separate errors. The adapter suppresses driver details. There are no application logs of names, slugs, credentials or raw failures. A lost acknowledgement during commit can leave the outcome unknown. Have a trusted administrator reconcile the slug and audit event before any retry.
+
+### Database privileges
+
+Apply 001 once, then 002 once in the disposable test database. Leave the readiness-only development setup above unchanged. The original tenant policies and runtime grants remain intact. A general insert grant would let its holder skip auditing. The function ties both writes together and avoids any need for a global tenant read policy.
+
+| Principal | Authority |
+|---|---|
+| Migration administrator | Owns the schema and tables. Runs [cluster role creation](db/platform_roles.sql) once and [database grants](db/provisioning.sql) separately. No application runs under this identity. |
+| `authdock_tenant_creator` | NOLOGIN function owner. Schema usage and column INSERT for the two writes. No table ownership, tenant reads, updates or RLS bypass. CREATE on the private schema exists only during ownership transfer. |
+| `authdock_provisioner` | NOLOGIN group with private schema usage and execute on the one function. No direct table privileges. |
+| `authdock_test_provisioner` | Disposable login inheriting the execute role, with a separate test password. Never grant it access to real data. |
+| `authdock_runtime` | Existing tenant and probe access only. Cannot create tenants or use the platform schema. |
+
+The function starts with invoker rights and PUBLIC execution revoked. Only after ownership transfer does it gain [SECURITY DEFINER](https://www.postgresql.org/docs/16/sql-createfunction.html#SQL-CREATEFUNCTION-SECURITY) rights. Its fixed search path puts `pg_catalog` first and `pg_temp` last, and table names are schema-qualified. The owner remains subject to [row security](https://www.postgresql.org/docs/16/ddl-rowsecurity.html). The platform table is private through schema and table privileges. It has no tenant-facing policy or grants.
+
+The database enforces the write boundary. Anyone holding the execute credential can assert an operator UUID directly, so protect that credential separately and keep it out of the HTTP process. Production authentication and operator registry integration remain future work. Follow the [Windows provisioning checks](docs/TESTING.md#tenant-provisioning-on-windows-11) to exercise the service in a disposable environment.
+
 ## What works
 
 - The [policy demo](internal/access/policy_test.go) uses trusted fixtures. The Go API uses PostgreSQL only for readiness.
 - [OpenAPI](api/authdock.openapi.yaml) and the [route index](docs/ROUTES.md) cover the two probes and 32 planned operations. The [original guide](docs/AuthDock_Approach_B.pdf) describes the earlier starter and long-term design.
-- PostgreSQL integration tests cover tenant transactions, application metadata and permission resolution. Authentication, management endpoints, cloud resources and deployment remain future work.
+- PostgreSQL integration tests cover tenant transactions, application metadata, permission resolution and internal tenant creation. Authentication, management endpoints, cloud resources and deployment remain future work.
 
 ## Design invariants
 
 - Resolve the registered client through an operator-controlled registry. Authenticate the user inside its tenant. Bind every later action to the authenticated subject, target API, session, tenant and current membership. Verify the tenant again on the business object. A path, header, client ID or email match alone proves no access.
-- Use a separate, non-owner, least-privilege application role without superuser or BYPASSRLS rights. For each transaction bind the verified tenant UUID with parameterized set_config('app.tenant_id', $1, true) before any query. Use that transaction, not a second pool connection. The custom setting is trusted application state, not a credential. Keep explicit tenant filters. The schema does not create runtime roles or grants.
+- Use a separate, non-owner, least-privilege application role without superuser or BYPASSRLS rights. For each tenant-scoped transaction bind the verified tenant UUID with parameterized set_config('app.tenant_id', $1, true) before any query. Use the same transaction throughout. The custom setting is trusted application state. Keep explicit tenant filters. The schema does not create runtime roles or grants.
 - One trusted issuer, globally unique UUID subjects and one tenant per subject. The demo labels T001 and U001 are readable aliases. An audience can recur in different tenants. Membership roles match both tenant and app. Tenant administrators are a separate relation. An app's manager role cannot grant tenant or operator authority.
 - Registration grants no application access by default. Bootstrap the first owner through a verified one-use invite generated by a separate operator. An authenticated admin must still grant membership and roles. Recheck effective permissions, account and session status for high-impact changes.
 - The external control plane, operator registry, OIDC transactions, refresh rotation, client credentials for confidential clients, recovery email delivery and deployment are future work. Use a maintained provider implementation and review storage semantics before integrating. No production-readiness or security audit is claimed.
