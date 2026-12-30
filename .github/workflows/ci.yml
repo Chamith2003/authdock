@@ -49,7 +49,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - name: Check migrations, repositories, tenant isolation and authorization
+      - name: Check migrations, isolation, authorization and tenant provisioning
         env:
           DB_CONTAINER: ${{ job.services.db.id }}
           DB_PORT: ${{ job.services.db.ports[5432] }}
@@ -57,21 +57,31 @@ jobs:
           AUTHDOCK_TEST_POSTGRES: '1'
           AUTHDOCK_TEST_TENANT_TX: '1'
           AUTHDOCK_TEST_AUTHORIZATION: '1'
+          AUTHDOCK_TEST_PROVISIONING: '1'
         shell: bash
         run: |
           admin=(docker exec -i "$DB_CONTAINER" psql -X -U postgres -d "$DB_NAME" -v ON_ERROR_STOP=1)
           "${admin[@]}" < db/migrations/001_approach_b.sql
+          "${admin[@]}" < db/migrations/002_tenant_provisioning.sql
           "${admin[@]}" < db/check.sql
           "${admin[@]}" < db/runtime.sql
           "${admin[@]}" < db/test/tenant_transactions.sql
           "${admin[@]}" < db/test/application_repository.sql
           "${admin[@]}" < db/authorization_read.sql
           "${admin[@]}" < db/test/authorization.sql
+          "${admin[@]}" < db/platform_roles.sql
+          "${admin[@]}" < db/provisioning.sql
+          "${admin[@]}" < db/test/provisioning.sql
           DB_PASSWORD=$(openssl rand -hex 24)
           echo "::add-mask::$DB_PASSWORD"
           printf '%s\n%s\n' "$DB_PASSWORD" "$DB_PASSWORD" | "${admin[@]}" -c '\password authdock_runtime'
           export DB_PASSWORD
+          AUTHDOCK_TEST_PROVISIONER_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$AUTHDOCK_TEST_PROVISIONER_PASSWORD"
+          printf '%s\n%s\n' "$AUTHDOCK_TEST_PROVISIONER_PASSWORD" "$AUTHDOCK_TEST_PROVISIONER_PASSWORD" | "${admin[@]}" -c '\password authdock_test_provisioner'
+          export AUTHDOCK_TEST_PROVISIONER_PASSWORD
           go test -count=1 -race -cover -v ./internal/database
+          "${admin[@]}" < db/test/verify_provisioning.sql
           # Only the disposable cluster administrator can remove a role grant.
           "${admin[@]}" -v revoke_cancel=1 < db/test/authorization.sql
           AUTHDOCK_TEST_AUTHORIZATION=revoked go test -count=1 -race -v -run '^TestAuthorization$' ./internal/database
