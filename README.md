@@ -170,13 +170,45 @@ The [application repository](internal/database/application.go) translates betwee
 
 The [lookup](db/queries/applications.sql) uses the unique pair `(tenant_id, audience)`. PostgreSQL evaluates both the explicit filter and its existing row policy. The repository returns ID and name only, including for disabled applications. This metadata cannot authorize access. Both missing and hidden rows produce `database.ErrApplicationNotFound`. Check errors with `errors.Is`. Other query errors retain their cause, including cancellation and deadlines. Use results only after `Run` returns successfully.
 
-The normal development login retains connectivity-only permissions. Follow [the disposable database instructions](docs/TESTING.md#tenant-transactions-on-windows-11) for the two extra test-only column grants. An existing Milestone 2 test database needs only the repeatable repository grant script.
+The normal development login retains connectivity-only permissions. Follow [the disposable database instructions](docs/TESTING.md#tenant-transactions-on-windows-11) for the two extra test-only column grants.
+
+## Database-backed authorization
+
+Authentication establishes a tenant-local identity. Authorization decides whether that identity may perform an action on a resource. The [access service](internal/access/service.go) expects a `VerifiedIdentity` from trusted authentication code. Constructing this value does not validate credentials, a token or a session. Never populate it directly from HTTP input. The resource owner determines the target tenant, API audience and required permission.
+
+The service takes a `GrantReader` interface. The [PostgreSQL repository](internal/database/authorization.go) implements that interface and receives the existing transaction runner. For example, a caller with a verified identity and a trusted booking could check one permission as follows.
+
+```go
+grants := database.NewAuthorizationRepository(database.NewTenantTx(pool))
+authorizer := access.NewService(grants)
+allowed, err := authorizer.Authorize(ctx, who, booking.Tenant, "hotel-api", "reservation:cancel:any")
+```
+
+Proceed only when `err == nil && allowed`. For the full booking decision, use `authorizer.Resolve(ctx, who, "hotel-api")` and, on success, pass the principal and booking to `access.CanCancel`. It also considers ownership and booking state.
+
+### Permission resolution lifecycle
+
+1. Reject incomplete identity or a mismatched resource tenant. The repository validates nonzero tenant and subject UUIDs.
+2. `TenantTx.Run` binds the tenant locally and supplies the transaction handle to sqlc. The [authorization query](db/queries/authorization.sql) reads the tenant, account, application, membership and grants in one PostgreSQL statement. All checks share a snapshot under READ COMMITTED.
+3. The existing view follows membership → role assignments → role permissions → permission codes. DISTINCT collapses overlapping grants. Joins include tenant, application and subject keys. The audience is unique only within its tenant.
+4. A missing membership yields no row. A LEFT JOIN retains a membership without grants as a row with a NULL permission. The service accepts only active tenants and accounts with an enabled application and membership. It sorts and deduplicates permissions before returning an `access.Principal`.
+5. `Resolve` returns `access.ErrDenied` for missing or ineligible identities. Eligible members without grants get an empty permission set. `Authorize` uses `access.Allows` and returns `false, nil` for policy denial. Database, cancellation and deadline failures return `false, err`. No partial principal survives a failed transaction. The resolver does not log identity or query values.
+
+Every decision reads the database again. A later read sees committed permission changes. A previously returned principal is a snapshot. Recheck sensitive privileges at the point of use. This read alone cannot make a later business write atomic.
+
+### View security and grants
+
+The migration defines `effective_permissions` with [security_invoker=true](https://www.postgresql.org/docs/16/sql-createview.html). The migration role owns the view. PostgreSQL applies the caller's privileges and RLS policies to the underlying tables. Access to the view alone is insufficient.
+
+The optional [authorization grants](db/authorization_read.sql) give `authdock_runtime` SELECT on the view and the referenced columns of seven tables. They include identifiers, statuses, application audience, enabled flags, role assignment keys, permission links and codes. These columns are also directly readable under RLS. The script grants no writes or access to emails, credentials, sessions, recovery tokens or audit events. It leaves `db/runtime.sql` and the applied migration unchanged.
+
+For this milestone apply the grants only in the [disposable test database](docs/TESTING.md#authorization-on-windows-11). Only its administrator changes the authorization fixtures. No HTTP endpoint calls the service yet.
 
 ## What works
 
 - The [policy demo](internal/access/policy_test.go) uses trusted fixtures. The Go API uses PostgreSQL only for readiness.
 - [OpenAPI](api/authdock.openapi.yaml) and the [route index](docs/ROUTES.md) cover the two probes and 32 planned operations. The [original guide](docs/AuthDock_Approach_B.pdf) describes the earlier starter and long-term design.
-- Tenant transactions and the sqlc-backed application metadata lookup are exercised in PostgreSQL integration tests. Authentication, management endpoints, cloud resources and deployment remain future work.
+- PostgreSQL integration tests cover tenant transactions, application metadata and permission resolution. Authentication, management endpoints, cloud resources and deployment remain future work.
 
 ## Design invariants
 

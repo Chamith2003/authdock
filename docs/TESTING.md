@@ -6,14 +6,15 @@ The policy demo, HTTP tests and SQL checks can run independently. The Go connect
 |---|---|---|
 | go vet ./... and go build ./... | Static checks and package compilation | No runtime integration |
 | go test -race -cover ./... | Policy decisions, configuration, HTTP probes, shutdown and a stalled handshake | Race checks only cover executed paths |
-| AUTHDOCK_TEST_POSTGRES=1 with go test -count=1 -v ./internal/database | Real pool ping, role verification and absence of user and credential grants | Skipped without opt-in |
+| AUTHDOCK_TEST_POSTGRES=1 with go test -count=1 -v ./internal/database | Real pool ping, restricted role, no whole-table user reads, email or credential reads | Skipped without opt-in |
 | AUTHDOCK_TEST_TENANT_TX=1 with TestTenantTransactions | RLS on application records, commits, rollback, cancellation, reuse and concurrency | Requires the disposable fixture below |
 | AUTHDOCK_TEST_TENANT_TX=1 with TestApplicationRepository | Generated pgx queries on one reused connection, isolation and rollback | Requires the additional column grants below |
+| AUTHDOCK_TEST_AUTHORIZATION=1 or revoked with TestAuthorization | Tenant and application isolation, effective grants, revocation, RLS and role restrictions | Requires the corresponding fixture state |
 | sqlc compile and sqlc diff | Query analysis against the migration and generated file consistency | No live database or privilege check |
 | go run ./cmd/demo | 12 expected decisions | Synthetic, trusted inputs |
 | db/check.sql | Two tenant contexts on one connection, scoped reads and writes, no context, cross-app assignment, suspension and duplicate email | No live Go connection pool |
 | OpenAPI 3.0.3 structural validation | File parses and follows the schema | No conformance claim for planned routes |
-| CI workflow | Linux jobs for Go, SQL, runtime connectivity and tenant transactions on push and pull requests including dev and main | No hosted run or deployment bundled |
+| CI workflow | Linux jobs for Go, sqlc, PostgreSQL 16 and authorization before and after revocation on push and pull requests including dev and main | No hosted run or deployment bundled |
 
 ## Check sqlc and repository unit tests
 
@@ -61,7 +62,7 @@ psql -X -h 127.0.0.1 -p $env:DB_PORT -U postgres -d authdock_tx_test -v ON_ERROR
 if ($LASTEXITCODE) { throw 'Repository grant failed' }
 ```
 
-The [original fixture](../db/test/tenant_transactions.sql) creates two synthetic tenants with one application each and the same audience. It grants the runtime role SELECT on `applications.tenant_id` and `applications.name`, plus UPDATE on `applications.name`. The [repository grant](../db/test/application_repository.sql) adds SELECT on `id` for the result and `audience` for the filter. Both scripts reject database names other than `authdock_tx_test`. No access to `enabled` is needed. The migration, role flags, development grants and forced row policies remain unchanged. Use the runtime password below and run one copy of the suite at a time.
+The [original fixture](../db/test/tenant_transactions.sql) creates two synthetic tenants with one application each and the same audience. It grants the runtime role SELECT on `applications.tenant_id` and `applications.name`, plus UPDATE on `applications.name`. The [repository grant](../db/test/application_repository.sql) adds SELECT on `id` for the result and `audience` for the filter. Both scripts reject database names other than `authdock_tx_test`. The separate authorization read needs `enabled` as described below. The migration, role flags, development grants and forced row policies remain unchanged. Use the runtime password below and run one copy of the suite at a time.
 
 ```powershell
 $env:DB_NAME = 'authdock_tx_test'
@@ -90,6 +91,91 @@ The Windows race command requires cgo and a supported C compiler. Without that t
 - A deadline during an active query can cause pgx to discard the connection. The test verifies a clean subsequent connection and unchanged data in this case. A separate test checks that the pool rejects a tenant supplied through a startup session default.
 - The concurrent test holds two transactions open together. Expect two distinct backend PIDs, with each transaction seeing exactly its own row.
 - These tests verify the database boundary for a tenant chosen by trusted code. They do not authenticate the caller or authorize a tenant selection.
+
+## Authorization on Windows 11
+
+Start with the existing Milestone 3 `authdock_tx_test` database on the dedicated local cluster. For a fresh setup follow [the tenant transaction instructions](#tenant-transactions-on-windows-11) through the repository grant first. Run from the project root in a dedicated PowerShell window. Use only disposable test data. Do not run simultaneous copies of this fixture.
+
+### 1. Check the generator and run offline tests
+
+```powershell
+$sqlc = ".\bin\sqlc-$((Get-Content -Raw .sqlc-version).Trim())\sqlc.exe"
+& $sqlc compile
+if ($LASTEXITCODE) { throw 'SQL compilation failed' }
+& $sqlc diff
+if ($LASTEXITCODE) { throw 'Generated files differ from SQL' }
+gofmt -l cmd internal
+go vet ./...
+go build ./...
+go test -count=1 -v ./internal/access
+go run ./cmd/demo
+```
+
+### 2. Prepare the test data as the local administrator
+
+The [fixture](../db/test/authorization.sql) adds tenants C, D and E alongside the earlier A/B tests. It checks the database name before writing. The [read grants](../db/authorization_read.sql) are a separate, reusable administrator script. Apply them to the test database only for this exercise. Both steps are repeatable.
+
+```powershell
+$env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
+$env:DB_PORT = '55432'
+$env:DB_NAME = 'authdock_tx_test'
+$adminArgs = @('-X', '-h', '127.0.0.1', '-p', $env:DB_PORT, '-U', 'postgres', '-d', $env:DB_NAME, '-v', 'ON_ERROR_STOP=1')
+psql @adminArgs -f db/test/authorization.sql -f db/authorization_read.sql
+if ($LASTEXITCODE) { throw 'Authorization setup failed' }
+```
+
+### 3. Run the complete suite and remove one permission
+
+Enter the restricted password at the PowerShell prompt. The later `psql` commands prompt separately for the local administrator password. Only the administrator changes grant links. The script restores the fixture even when the second test fails.
+
+```powershell
+$env:DB_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'Runtime password' -AsSecureString)).Password
+$env:AUTHDOCK_TEST_POSTGRES = '1'
+$env:AUTHDOCK_TEST_TENANT_TX = '1'
+$env:AUTHDOCK_TEST_AUTHORIZATION = '1'
+try {
+    go test -count=1 -v -race -cover -ldflags=-linkmode=external ./...
+    if ($LASTEXITCODE) { throw 'Full suite failed' }
+    go test -count=1 '-coverpkg=./internal/database/internal/dbgen' ./internal/database
+    if ($LASTEXITCODE) { throw 'Generated query coverage failed' }
+    psql @adminArgs -v revoke_cancel=1 -f db/test/authorization.sql
+    if ($LASTEXITCODE) { throw 'Permission removal failed' }
+    try {
+        $env:AUTHDOCK_TEST_AUTHORIZATION = 'revoked'
+        go test -count=1 -v -race -ldflags=-linkmode=external -run '^TestAuthorization$' ./internal/database
+        if ($LASTEXITCODE) { throw 'Revocation check failed' }
+    } finally {
+        psql @adminArgs -f db/test/authorization.sql
+        if ($LASTEXITCODE) { throw 'Repeat step 2 to restore the test fixture' }
+    }
+} finally {
+    Remove-Item Env:DB_PASSWORD, Env:AUTHDOCK_TEST_POSTGRES, Env:AUTHDOCK_TEST_TENANT_TX, Env:AUTHDOCK_TEST_AUTHORIZATION, Env:DB_NAME
+}
+```
+
+Expect `TestAuthorization` to pass in both modes. The second pass expects the cancellation grant to be absent. A service unit test also changes grants between reads on one service instance. Without the authorization flag the live authorization test skips. The test uses one pooled connection, checks its backend PID across tenants and verifies unscoped access yields no records. A deadline while waiting for the only connection and a closed pool must deny access with an operational error.
+
+### 4. Inspect the effective permissions manually
+
+Connect with the restricted runtime password after restoring the fixture.
+
+```powershell
+psql -X -h 127.0.0.1 -p 55432 -U authdock_runtime -d authdock_tx_test
+```
+
+In psql run the following statements. The unfiltered counts deliberately test the view's row policies. The tenant setting is supplied manually only for this isolated exercise.
+
+```sql
+SELECT count(*) FROM public.effective_permissions;
+BEGIN;
+SELECT set_config('app.tenant_id', 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', true);
+SELECT audience, code FROM public.effective_permissions ORDER BY audience, code;
+ROLLBACK;
+SELECT count(*) FROM public.effective_permissions;
+\q
+```
+
+Both counts should be zero. Inside the transaction expect three hotel grants (`reservation:cancel:any`, `reservation:read`, `reservation:update`) and only `report:read` for reports. Two roles share the hotel read grant. It appears once. Tenant D reuses the same hotel audience and application UUID but has only `other:read`. Tenant E is suspended. The dedicated authorization tests also check inactive accounts, disabled applications and memberships, missing records, an empty role, a membership without roles and the absence of sensitive column privileges.
 
 ## Before the first live demonstration
 
