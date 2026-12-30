@@ -63,9 +63,10 @@ func TestPostgresConnectivity(t *testing.T) {
 	err = pool.QueryRow(ctx, `
 		SELECT current_user = 'authdock_runtime'
 		   AND NOT has_table_privilege('public.users', 'SELECT,INSERT,UPDATE,DELETE')
-		   AND NOT has_table_privilege('public.credentials', 'SELECT')
+		   AND NOT has_column_privilege('public.users', 'email', 'SELECT')
+		   AND NOT has_any_column_privilege('public.credentials', 'SELECT')
 	`).Scan(&restricted)
 	if err != nil || !restricted {
-		t.Fatal("expected the migrated database with a connectivity-only role")
+		t.Fatal("expected the migrated database with a restricted runtime role")
 	}
 }
