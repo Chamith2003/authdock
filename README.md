@@ -49,7 +49,7 @@ On later runs, set the first three variables above and use the same `pg_ctl ... 
 | DB_CONNECT_TIMEOUT | 3s | Positive duration up to 10s for dialing and separately for the role check |
 | DB_PING_TIMEOUT | 2s | Positive duration up to 5s for the entire readiness request's database work |
 
-The pool opens connections on demand, keeps a minimum of zero, retires idle connections after five minutes and limits connection lifetime to one hour. Each new connection checks for elevated role attributes, role memberships, database or public schema creation privileges and ownership of public relations. No tenant queries run.
+The pool opens connections on demand, keeps a minimum of zero, retires idle connections after five minutes and limits connection lifetime to one hour. Each new connection checks for elevated role attributes, role memberships, database or public schema creation privileges, ownership of public relations and a preconfigured tenant setting. The health endpoints never read tenant records.
 
 ```powershell
 $env:DB_NAME = 'authdock_dev'
@@ -99,11 +99,32 @@ go test -race -cover -ldflags=-linkmode=external ./...
 
 Formatting should print no paths. Race checks require cgo and a supported C compiler. External linking worked with the local Windows MinGW setup. Linux CI uses `go test -race -cover ./...` and runs a separate PostgreSQL 16 job with disposable credentials.
 
+### 5. Verify tenant transactions
+
+Use the [Milestone 2 PowerShell instructions](docs/TESTING.md#tenant-transactions-on-windows-11) to create a separate disposable database called `authdock_tx_test`. It uses the same cluster-wide runtime login from step 1. The fixture grants column access only in that database. Keep the API pointed at `authdock_dev`.
+
+The [transaction runner](internal/database/tenant.go) is available for future repositories. Construct it once with `database.NewTenantTx(pool)` and inject it into the service that owns a unit of work. Only trusted application code may select the tenant. Parsing a UUID verifies its shape. The application must independently establish the caller's authority before starting the transaction.
+
+```go
+// Example inside a service that has already verified the tenant.
+id, err := database.ParseTenantID(verifiedTenantUUID)
+if err != nil {
+    return err
+}
+return transactions.Run(ctx, id, func(ctx context.Context, q database.DBTX) error {
+    return repository.DoWork(ctx, q, id)
+})
+```
+
+`DoWork` illustrates a future repository method. Use the callback's query handle for every statement, keep explicit tenant predicates and close any result rows before returning. Never use a pool query inside the callback, retain its handle or issue session settings or transaction commands from a repository. The runner binds the tenant on a single connection with `set_config('app.tenant_id', $1, true)`. PostgreSQL restores the prior setting at commit or rollback. The existing RLS policies treat a missing or empty setting as out of scope.
+
+Pass a context with a deadline appropriate to the operation. The runner checks cancellation before beginning and before committing. Callback errors and panics trigger deferred rollback with an independent five-second cleanup deadline. A failed commit is returned to the caller. If the network fails during commit, the outcome can be uncertain. Reconcile the operation before retrying a write.
+
 ## What works
 
 - The [policy demo](internal/access/policy_test.go) uses trusted fixtures. The Go API uses PostgreSQL only for readiness.
 - [OpenAPI](api/authdock.openapi.yaml) and the [route index](docs/ROUTES.md) cover the two probes and 32 planned operations. The [original guide](docs/AuthDock_Approach_B.pdf) describes the earlier starter and long-term design.
-- Authentication, tenant-scoped Go queries, sqlc, cloud resources and deployment remain future work.
+- The tenant transaction runner and PostgreSQL isolation tests are implemented. Authentication, business repositories, sqlc, cloud resources and deployment remain future work.
 
 ## Design invariants
 

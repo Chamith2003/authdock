@@ -39,10 +39,11 @@ func Open(ctx context.Context, db config.Database) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-// Reject privileged or owner logins before making the connection available.
+// Reject privileged logins and session defaults that could survive a transaction.
 func checkRuntimeRole(ctx context.Context, conn *pgx.Conn) error {
 	const query = `
 		SELECT current_user = 'authdock_runtime' AND session_user = current_user
+		    AND nullif(current_setting('app.tenant_id', true), '') IS NULL
 		    AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication)
 		    AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)
 		    AND NOT has_database_privilege(current_database(), 'CREATE')
