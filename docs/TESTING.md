@@ -10,6 +10,7 @@ The policy demo, HTTP tests and SQL checks can run independently. The Go connect
 | AUTHDOCK_TEST_TENANT_TX=1 with TestTenantTransactions | RLS on application records, commits, rollback, cancellation, reuse and concurrency | Requires the disposable fixture below |
 | AUTHDOCK_TEST_TENANT_TX=1 with TestApplicationRepository | Generated pgx queries on one reused connection, isolation and rollback | Requires the additional column grants below |
 | AUTHDOCK_TEST_AUTHORIZATION=1 or revoked with TestAuthorization | Tenant and application isolation, effective grants, revocation, RLS and role restrictions | Requires the corresponding fixture state |
+| AUTHDOCK_TEST_PROVISIONING=1 with TestProvisioning and db/test/verify_provisioning.sql | Restricted creation, slug conflicts, rollback, deadlines, actor and timestamp | Test-only operator decisions and a separate disposable login |
 | sqlc compile and sqlc diff | Query analysis against the migration and generated file consistency | No live database or privilege check |
 | go run ./cmd/demo | 12 expected decisions | Synthetic, trusted inputs |
 | db/check.sql | Two tenant contexts on one connection, scoped reads and writes, no context, cross-app assignment, suspension and duplicate email | No live Go connection pool |
@@ -176,6 +177,109 @@ SELECT count(*) FROM public.effective_permissions;
 ```
 
 Both counts should be zero. Inside the transaction expect three hotel grants (`reservation:cancel:any`, `reservation:read`, `reservation:update`) and only `report:read` for reports. Two roles share the hotel read grant. It appears once. Tenant D reuses the same hotel audience and application UUID but has only `other:read`. Tenant E is suspended. The dedicated authorization tests also check inactive accounts, disabled applications and memberships, missing records, an empty role, a membership without roles and the absence of sensitive column privileges.
+
+## Tenant provisioning on Windows 11
+
+Use the disposable `authdock_tx_test` database on the README's **dedicated local cluster**. Start from the completed M4 fixture with the cancellation grant restored. For a fresh setup, follow [tenant transactions](#tenant-transactions-on-windows-11) through the repository grant and [authorization](#authorization-on-windows-11) through fixture step 2. Keep all fixture scripts away from development and production databases. Roles are cluster-wide. Never install the test login on a cluster with real provisioning access.
+
+### 1. Check local sources
+
+Use a new PowerShell window at the repository root. Install the [pinned generator](../README.md#6-install-sqlc-on-windows-11-x64) if needed. Expect v1.32.0 and no formatting or generator differences.
+
+```powershell
+git status --short --branch
+$sqlc = ".\bin\sqlc-$((Get-Content -Raw .sqlc-version).Trim())\sqlc.exe"
+& $sqlc version
+& $sqlc compile
+if ($LASTEXITCODE) { throw 'sqlc compile failed' }
+& $sqlc diff
+if ($LASTEXITCODE) { throw 'generated files differ' }
+gofmt -l cmd internal
+go vet ./...
+go build ./...
+go test -count=1 -v -cover ./...
+go run ./cmd/demo
+```
+
+Without opt-in flags, expect five skipped live tests and 12/12 demo checks. Platform unit tests use injected decisions. They cover audience confusion, a missing or malformed operator, absent permission, an unavailable authorizer, input boundaries, normalization and cancellation. The route test expects HTTP 404 for `POST /v1/tenants`.
+
+### 2. Apply the upgrade once
+
+Run the first block whenever you open a new terminal. Adjust the PostgreSQL tools path for your installed version.
+
+```powershell
+$env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
+$env:DB_PORT = '55432'
+$env:DB_NAME = 'authdock_tx_test'
+$adminArgs = @('-X', '-h', '127.0.0.1', '-p', $env:DB_PORT, '-U', 'postgres', '-d', $env:DB_NAME, '-v', 'ON_ERROR_STOP=1')
+```
+
+Run the following block only for the first upgrade from M4. Each file commits separately. If setup stops, resume at the first unapplied file. The two NOLOGIN roles are created once per cluster. The fixture creates a cluster-wide test login and a database-local failing audit check for one synthetic actor. Use a new password distinct from the administrator and runtime passwords. The final command uses psql's interactive password prompt.
+
+```powershell
+psql @adminArgs -f db/migrations/002_tenant_provisioning.sql -f db/check.sql
+if ($LASTEXITCODE) { throw 'Migration or isolation check failed' }
+psql @adminArgs -f db/platform_roles.sql -f db/provisioning.sql -f db/test/provisioning.sql
+if ($LASTEXITCODE) { throw 'Provisioning setup failed' }
+psql @adminArgs -c '\password authdock_test_provisioner'
+if ($LASTEXITCODE) { throw 'Test role password setup failed' }
+```
+
+### 3. Exercise the internal service and verify committed data
+
+Run this block again without repeating setup. Tests use random slugs and leave successful rows in the disposable database for inspection. Use a supported C compiler for the Windows race detector. Without one, remove `-race -ldflags=-linkmode=external` and record the race check as skipped.
+
+```powershell
+$env:DB_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'Runtime password' -AsSecureString)).Password
+$env:AUTHDOCK_TEST_PROVISIONER_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'Test provisioner password' -AsSecureString)).Password
+$env:AUTHDOCK_TEST_POSTGRES = '1'
+$env:AUTHDOCK_TEST_TENANT_TX = '1'
+$env:AUTHDOCK_TEST_AUTHORIZATION = '1'
+$env:AUTHDOCK_TEST_PROVISIONING = '1'
+try {
+    go test -count=1 -v -race -ldflags=-linkmode=external -cover ./...
+    if ($LASTEXITCODE) { throw 'Full race suite failed' }
+    go test -count=3 -v -run '^TestProvisioning$' ./internal/database
+    if ($LASTEXITCODE) { throw 'Repeated provisioning tests failed' }
+    go test -count=1 '-coverpkg=./internal/database/internal/dbgen' ./internal/database
+    if ($LASTEXITCODE) { throw 'Generated query coverage failed' }
+} finally {
+    Remove-Item Env:DB_PASSWORD, Env:AUTHDOCK_TEST_PROVISIONER_PASSWORD, Env:AUTHDOCK_TEST_POSTGRES, Env:AUTHDOCK_TEST_TENANT_TX, Env:AUTHDOCK_TEST_AUTHORIZATION, Env:AUTHDOCK_TEST_PROVISIONING, Env:DB_NAME
+}
+psql @adminArgs -f db/test/verify_provisioning.sql
+if ($LASTEXITCODE) { throw 'Committed state or audit verification failed' }
+```
+
+Expect all five PostgreSQL tests to run. Eight calls contest one slug, with one success and seven conflicts. An audit constraint rejects the first attempt at the retry slug. The next call with a different operator must succeed. A held unique index entry makes another request time out. The [administrator check](../db/test/verify_provisioning.sql) verifies persisted state after Go exits, including the absence of timed-out tenants. CI also reruns the M4 authorization check after revocation.
+
+### 4. Inspect results and privileges manually
+
+Use the same PowerShell window, where `$adminArgs` still points at the disposable database. No test password remains in the environment.
+
+```powershell
+psql @adminArgs
+```
+
+Run these commands in psql as the local test administrator.
+
+```sql
+SELECT t.slug, t.status, e.tenant_id, e.operator_id, e.action, e.occurred_at
+FROM public.tenants AS t
+LEFT JOIN platform.audit_events AS e ON e.tenant_id = t.id
+WHERE t.slug LIKE 'm51-%'
+ORDER BY t.created_at DESC LIMIT 12;
+SELECT rolname, rolcanlogin, rolsuper, rolbypassrls,
+       has_function_privilege(oid, 'platform.create_tenant(uuid,text,text)', 'EXECUTE') AS can_create,
+       has_any_column_privilege(oid, 'public.tenants', 'INSERT') AS direct_insert
+FROM pg_roles
+WHERE rolname IN ('authdock_runtime', 'authdock_tenant_creator',
+                  'authdock_provisioner', 'authdock_test_provisioner');
+\q
+```
+
+Each full provisioning run adds three active tenants (`ok`, `race`, `retry`) with one `tenant.created` event each. The actor UUID ends in `0001`. No role listed should have superuser or RLS bypass. Only the NOLOGIN function owner has direct tenant insert rights. The runtime has neither execution nor insert rights. The owner, execute group and test login can execute the function.
+
+With the normal API running against `authdock_dev`, run `curl.exe -i -X POST http://127.0.0.1:8080/v1/tenants` and expect 404. Only the probes run. The internal service has no public operator authentication flow.
 
 ## Before the first live demonstration
 
