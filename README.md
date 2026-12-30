@@ -103,28 +103,80 @@ Formatting should print no paths. Race checks require cgo and a supported C comp
 
 Use the [Milestone 2 PowerShell instructions](docs/TESTING.md#tenant-transactions-on-windows-11) to create a separate disposable database called `authdock_tx_test`. It uses the same cluster-wide runtime login from step 1. The fixture grants column access only in that database. Keep the API pointed at `authdock_dev`.
 
-The [transaction runner](internal/database/tenant.go) is available for future repositories. Construct it once with `database.NewTenantTx(pool)` and inject it into the service that owns a unit of work. Only trusted application code may select the tenant. Parsing a UUID verifies its shape. The application must independently establish the caller's authority before starting the transaction.
+Construct the [transaction runner](internal/database/tenant.go) once with `database.NewTenantTx(pool)` and inject it into the service that owns a unit of work. Only trusted application code may select the tenant. Parsing a UUID verifies its shape. The application must independently establish the caller's authority before starting the transaction.
 
 ```go
-// Example inside a service that has already verified the tenant.
-id, err := database.ParseTenantID(verifiedTenantUUID)
-if err != nil {
-    return err
+// The caller already verified this tenant and set a deadline on ctx.
+func lookup(ctx context.Context, transactions *database.TenantTx, id database.TenantID, audience string) (database.ApplicationSummary, error) {
+    var result database.ApplicationSummary
+    err := transactions.Run(ctx, id, func(ctx context.Context, q database.DBTX) error {
+        repo := database.NewApplicationRepository(q)
+        app, err := repo.GetByAudience(ctx, id, audience)
+        result = app
+        return err
+    })
+    if err != nil {
+        return database.ApplicationSummary{}, err
+    }
+    return result, nil
 }
-return transactions.Run(ctx, id, func(ctx context.Context, q database.DBTX) error {
-    return repository.DoWork(ctx, q, id)
-})
 ```
 
-`DoWork` illustrates a future repository method. Use the callback's query handle for every statement, keep explicit tenant predicates and close any result rows before returning. Never use a pool query inside the callback, retain its handle or issue session settings or transaction commands from a repository. The runner binds the tenant on a single connection with `set_config('app.tenant_id', $1, true)`. PostgreSQL restores the prior setting at commit or rollback. The existing RLS policies treat a missing or empty setting as out of scope.
+Use the callback's query handle for every statement, keep explicit tenant predicates and close any result rows before returning. Never use a pool query inside the callback, retain its handle or issue session settings or transaction commands from a repository. The runner binds the tenant on a single connection with `set_config('app.tenant_id', $1, true)`. PostgreSQL restores the prior setting at commit or rollback. The existing RLS policies treat a missing or empty setting as out of scope.
 
 Pass a context with a deadline appropriate to the operation. The runner checks cancellation before beginning and before committing. Callback errors and panics trigger deferred rollback with an independent five-second cleanup deadline. A failed commit is returned to the caller. If the network fails during commit, the outcome can be uncertain. Reconcile the operation before retrying a write.
+
+### 6. Install sqlc on Windows 11 x64
+
+The repository includes generated Go source, so ordinary Go builds do not require the generator. For SQL work, run these commands from the project root. The [version pin](.sqlc-version) selects the [official sqlc release](https://github.com/sqlc-dev/sqlc/releases/tag/v1.32.0). The archive and executable stay in the ignored `bin` directory.
+
+```powershell
+$version = (Get-Content -Raw .sqlc-version).Trim()
+$dir = ".\bin\sqlc-$version"
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$archive = "$dir\sqlc.zip"
+curl.exe -fLsS --retry 2 "https://github.com/sqlc-dev/sqlc/releases/download/v$version/sqlc_${version}_windows_amd64.zip" -o $archive
+if ($LASTEXITCODE -ne 0) { throw 'sqlc download failed' }
+if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '18cd7fc354f8c46fd0a2d1c66c13747793237c3788984706394a2233696bfc57') { throw 'sqlc checksum mismatch' }
+Expand-Archive -LiteralPath $archive -DestinationPath $dir -Force
+$sqlc = "$dir\sqlc.exe"
+& $sqlc version
+```
+
+On a new terminal, set `$sqlc` as shown below. When upgrading, update the pin and both archive checksums (Windows here and Linux in CI), regenerate and review the diff.
+
+### 7. Edit and generate queries
+
+1. Add named statements under [db/queries](db/queries). Use `-- name: GetApplicationByAudience :one` for the existing single-row lookup. Bind parameters with `sqlc.arg(...)` and include an explicit tenant predicate. Select only the columns the operation needs.
+2. [sqlc.yaml](sqlc.yaml) analyzes the PostgreSQL migration files and produces pgx/v5 code in [dbgen](internal/database/internal/dbgen). It excludes runtime and test setup scripts. No database credentials are needed for generation.
+3. Run the following commands, review the generated changes and include them with the SQL in source control. Never edit generated files manually.
+
+```powershell
+$sqlc = ".\bin\sqlc-$((Get-Content -Raw .sqlc-version).Trim())\sqlc.exe"
+& $sqlc compile
+if ($LASTEXITCODE) { throw 'SQL compilation failed' }
+& $sqlc generate
+if ($LASTEXITCODE) { throw 'SQL generation failed' }
+& $sqlc diff
+if ($LASTEXITCODE) { throw 'Generated Go files are out of date' }
+go test -count=1 ./internal/database/...
+```
+
+Use [sqlc diff](https://docs.sqlc.dev/en/latest/howto/ci-cd.html) **before** generation to check an existing checkout for drift. CI runs compile and diff without regenerating the working tree.
+
+### Repository boundary
+
+The [application repository](internal/database/application.go) translates between Go application types and the [generated query](internal/database/internal/dbgen/applications.sql.go). Its constructor receives the transaction-bound `DBTX` and passes it to `dbgen.New`. Go accepts the handle because it implements the generated interface's methods. Keep generated types inside the adapter. A future repository used in the same unit of work should receive the same callback handle.
+
+The [lookup](db/queries/applications.sql) uses the unique pair `(tenant_id, audience)`. PostgreSQL evaluates both the explicit filter and its existing row policy. The repository returns ID and name only, including for disabled applications. This metadata cannot authorize access. Both missing and hidden rows produce `database.ErrApplicationNotFound`. Check errors with `errors.Is`. Other query errors retain their cause, including cancellation and deadlines. Use results only after `Run` returns successfully.
+
+The normal development login retains connectivity-only permissions. Follow [the disposable database instructions](docs/TESTING.md#tenant-transactions-on-windows-11) for the two extra test-only column grants. An existing Milestone 2 test database needs only the repeatable repository grant script.
 
 ## What works
 
 - The [policy demo](internal/access/policy_test.go) uses trusted fixtures. The Go API uses PostgreSQL only for readiness.
 - [OpenAPI](api/authdock.openapi.yaml) and the [route index](docs/ROUTES.md) cover the two probes and 32 planned operations. The [original guide](docs/AuthDock_Approach_B.pdf) describes the earlier starter and long-term design.
-- The tenant transaction runner and PostgreSQL isolation tests are implemented. Authentication, business repositories, sqlc, cloud resources and deployment remain future work.
+- Tenant transactions and the sqlc-backed application metadata lookup are exercised in PostgreSQL integration tests. Authentication, management endpoints, cloud resources and deployment remain future work.
 
 ## Design invariants
 

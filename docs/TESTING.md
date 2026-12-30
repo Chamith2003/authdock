@@ -8,10 +8,29 @@ The policy demo, HTTP tests and SQL checks can run independently. The Go connect
 | go test -race -cover ./... | Policy decisions, configuration, HTTP probes, shutdown and a stalled handshake | Race checks only cover executed paths |
 | AUTHDOCK_TEST_POSTGRES=1 with go test -count=1 -v ./internal/database | Real pool ping, role verification and absence of user and credential grants | Skipped without opt-in |
 | AUTHDOCK_TEST_TENANT_TX=1 with TestTenantTransactions | RLS on application records, commits, rollback, cancellation, reuse and concurrency | Requires the disposable fixture below |
+| AUTHDOCK_TEST_TENANT_TX=1 with TestApplicationRepository | Generated pgx queries on one reused connection, isolation and rollback | Requires the additional column grants below |
+| sqlc compile and sqlc diff | Query analysis against the migration and generated file consistency | No live database or privilege check |
 | go run ./cmd/demo | 12 expected decisions | Synthetic, trusted inputs |
 | db/check.sql | Two tenant contexts on one connection, scoped reads and writes, no context, cross-app assignment, suspension and duplicate email | No live Go connection pool |
 | OpenAPI 3.0.3 structural validation | File parses and follows the schema | No conformance claim for planned routes |
 | CI workflow | Linux jobs for Go, SQL, runtime connectivity and tenant transactions on push and pull requests including dev and main | No hosted run or deployment bundled |
+
+## Check sqlc and repository unit tests
+
+Use [the pinned Windows generator](../README.md#6-install-sqlc-on-windows-11-x64) from the project root. To check a pull request, run the consistency check before regenerating anything.
+
+```powershell
+$sqlc = ".\bin\sqlc-$((Get-Content -Raw .sqlc-version).Trim())\sqlc.exe"
+& $sqlc version
+& $sqlc compile
+if ($LASTEXITCODE) { throw 'SQL compilation failed' }
+& $sqlc diff
+if ($LASTEXITCODE) { throw 'Generated files differ from the SQL' }
+go test -count=1 -v -run '^TestApplication(GetByAudience|RejectsMissingTenant)$' ./internal/database
+go test -count=1 '-coverpkg=./internal/database/internal/dbgen' -run '^TestApplicationGetByAudience$' ./internal/database
+```
+
+The unit tests inject a small DBTX stand-in and execute the generated method. They verify UUID and audience binding, result scanning, error mapping and exactly one query per lookup. A missing tenant ID must fail before SQL runs. Go's default per-package coverage can show 0% for the generated package because the tests live in its parent. The explicit `-coverpkg` command measures that code from the repository tests.
 
 ## Tenant transactions on Windows 11
 
@@ -26,7 +45,7 @@ pg_ctl -D $data status
 # pg_ctl -D $data -l "$data\server.log" -o "-h 127.0.0.1 -p $env:DB_PORT" -w start
 ```
 
-Create the disposable test database once. Enter the administrator password at the prompts. Stop on any setup error. If this database already contains the fixture, skip creation and proceed to the test commands.
+Create the disposable test database once. Enter the administrator password at the prompts. Stop on any setup error. If you already have the Milestone 2 fixture, skip the creation block and proceed to the repository grant below.
 
 ```powershell
 createdb -h 127.0.0.1 -p $env:DB_PORT -U postgres authdock_tx_test
@@ -35,7 +54,14 @@ psql -X -h 127.0.0.1 -p $env:DB_PORT -U postgres -d authdock_tx_test -v ON_ERROR
 if ($LASTEXITCODE -ne 0) { throw 'Database setup failed' }
 ```
 
-The [fixture](../db/test/tenant_transactions.sql) refuses other database names. It creates two synthetic tenants with one application each and the same audience. Only in this database, it grants the existing runtime role SELECT on `applications.tenant_id` and `applications.name`, plus UPDATE on `applications.name`. The original migration, role flags and forced row policies remain in effect. The Go tests use only the runtime password. Keep this database disposable and run one copy of the suite at a time.
+**Milestone 3 repository grant for both new and existing fixtures.** Run as administrator. This step is repeatable.
+
+```powershell
+psql -X -h 127.0.0.1 -p $env:DB_PORT -U postgres -d authdock_tx_test -v ON_ERROR_STOP=1 -f db/test/application_repository.sql
+if ($LASTEXITCODE) { throw 'Repository grant failed' }
+```
+
+The [original fixture](../db/test/tenant_transactions.sql) creates two synthetic tenants with one application each and the same audience. It grants the runtime role SELECT on `applications.tenant_id` and `applications.name`, plus UPDATE on `applications.name`. The [repository grant](../db/test/application_repository.sql) adds SELECT on `id` for the result and `audience` for the filter. Both scripts reject database names other than `authdock_tx_test`. No access to `enabled` is needed. The migration, role flags, development grants and forced row policies remain unchanged. Use the runtime password below and run one copy of the suite at a time.
 
 ```powershell
 $env:DB_NAME = 'authdock_tx_test'
@@ -46,7 +72,7 @@ $env:AUTHDOCK_TEST_TENANT_TX = '1'
 try {
     go test -count=1 -v -race -cover -ldflags=-linkmode=external ./...
     if ($LASTEXITCODE -ne 0) { throw 'Test suite failed' }
-    go test -count=3 -v -run '^TestTenantTransactions$' ./internal/database
+    go test -count=3 -v -run '^Test(ApplicationRepository|TenantTransactions)$' ./internal/database
     if ($LASTEXITCODE -ne 0) { throw 'Repeat test failed' }
 } finally {
     Remove-Item Env:DB_PASSWORD, Env:AUTHDOCK_TEST_POSTGRES, Env:AUTHDOCK_TEST_TENANT_TX, Env:DB_NAME
@@ -57,7 +83,9 @@ The Windows race command requires cgo and a supported C compiler. Without that t
 
 ### Reading the results
 
-- Look for PASS on both `TestPostgresConnectivity` and `TestTenantTransactions`. The latter sets pool size internally. Its single-connection checks compare `pg_backend_pid()` across tenants, commits and rollbacks. The PID must stay the same while each unscoped query sees zero rows and updates zero rows.
+- Look for PASS on `TestPostgresConnectivity`, `TestTenantTransactions` and `TestApplicationRepository`. The single-connection checks compare `pg_backend_pid()` across tenants, commits and rollbacks. The PID must stay the same while each unscoped query sees zero rows and updates zero rows.
+- The repository must resolve each tenant's own `shared-api` record. Passing B's ID inside A's transaction must yield the same missing result as an unknown audience. Repeat in reverse. A transaction without a tenant setting must also see no application.
+- The repository reads a pending name change through the transaction handle. An intentional callback error rolls it back and a subsequent read verifies the original name. Canceled and expired query contexts must propagate their original Go errors.
 - The commit test toggles tenant A's fixture name between `A` and `A2`. Tenant B stays `B` after callback failure, an aborted commit, panic, cancellation and deadline expiry. Tests deliberately omit filters in RLS probes so an application predicate cannot hide a broken policy.
 - A deadline during an active query can cause pgx to discard the connection. The test verifies a clean subsequent connection and unchanged data in this case. A separate test checks that the pool rejects a tenant supplied through a startup session default.
 - The concurrent test holds two transactions open together. Expect two distinct backend PIDs, with each transaction seeing exactly its own row.
