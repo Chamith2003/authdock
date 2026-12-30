@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -39,9 +38,6 @@ type DBTX interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-// Expose only query methods. The runner owns the transaction lifecycle.
-type tenantQueries struct{ DBTX }
-
 // TenantTx can be shared across requests. Each Run gets a separate transaction.
 type TenantTx struct {
 	pool *pgxpool.Pool
@@ -54,38 +50,14 @@ func NewTenantTx(pool *pgxpool.Pool) *TenantTx {
 // Run binds a verified tenant for the lifetime of one transaction. Use the
 // supplied context and queries synchronously, close rows, and return any error.
 // Never issue transaction control or session-setting SQL in the callback.
-func (s *TenantTx) Run(ctx context.Context, tenant TenantID, fn func(context.Context, DBTX) error) (err error) {
+func (s *TenantTx) Run(ctx context.Context, tenant TenantID, fn func(context.Context, DBTX) error) error {
 	if !tenant.id.Valid || tenant.id.Bytes == [16]byte{} {
 		return ErrInvalidTenantID
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin tenant transaction: %w", err)
-	}
-	defer func() {
-		// A canceled request still needs cleanup. pgx returns ErrTxClosed
-		// after commit and discards a connection if rollback fails.
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if rollbackErr := tx.Rollback(cleanup); rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
-			err = errors.Join(err, fmt.Errorf("rollback tenant transaction: %w", rollbackErr))
+	return runTransaction(ctx, s.pool, func(ctx context.Context, q DBTX) error {
+		if _, err := q.Exec(ctx, "SELECT pg_catalog.set_config('app.tenant_id', $1, true)", tenant.String()); err != nil {
+			return fmt.Errorf("bind tenant: %w", err)
 		}
-	}()
-
-	if _, err := tx.Exec(ctx, "SELECT pg_catalog.set_config('app.tenant_id', $1, true)", tenant.String()); err != nil {
-		return fmt.Errorf("bind tenant: %w", err)
-	}
-	if err := fn(ctx, tenantQueries{tx}); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit tenant transaction: %w", err)
-	}
-	return nil
+		return fn(ctx, q)
+	})
 }
