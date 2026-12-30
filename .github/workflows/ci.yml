@@ -11,6 +11,19 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - name: Install pinned sqlc for Linux amd64
+        shell: bash
+        run: |
+          version=$(cat .sqlc-version)
+          dir="$RUNNER_TEMP/sqlc-bin"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 "https://github.com/sqlc-dev/sqlc/releases/download/v$version/sqlc_${version}_linux_amd64.tar.gz" -o "$dir/sqlc.tar.gz"
+          echo "5e7d5d0b13627b92b57f742a7ffeec3bcbf55ffbd99d7df3b70db4a38546fd91  $dir/sqlc.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/sqlc.tar.gz" -C "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+      - run: sqlc version
+      - run: sqlc compile
+      - run: sqlc diff
       - name: Check formatting
         run: test -z "$(gofmt -l cmd internal)"
       - run: go vet ./...
@@ -36,7 +49,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - name: Check migration, runtime connectivity and tenant transactions
+      - name: Check migration, runtime connectivity, tenant transactions and application repository
         env:
           DB_CONTAINER: ${{ job.services.db.id }}
           DB_PORT: ${{ job.services.db.ports[5432] }}
@@ -50,6 +63,7 @@ jobs:
           "${admin[@]}" < db/check.sql
           "${admin[@]}" < db/runtime.sql
           "${admin[@]}" < db/test/tenant_transactions.sql
+          "${admin[@]}" < db/test/application_repository.sql
           DB_PASSWORD=$(openssl rand -hex 24)
           echo "::add-mask::$DB_PASSWORD"
           printf '%s\n%s\n' "$DB_PASSWORD" "$DB_PASSWORD" | "${admin[@]}" -c '\password authdock_runtime'
