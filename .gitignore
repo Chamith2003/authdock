@@ -1,0 +1,38 @@
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.tfstate*
+.terraform/
+coverage.out
+bin/
+*.exe
+
+# Go test files
+*.test
+coverage.html
+
+# Logs
+*.log
+
+# IDE
+.idea/
+.vscode/
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Terraform variables
+*.tfvars
+*.tfvars.json
+
+# Database backups
+*.dump
+*.backup
+
+# Additional credentials
+*.p12
+*.pfx
+secrets/
