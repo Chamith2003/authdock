@@ -1,4 +1,4 @@
-module example.com/authdock
+module github.com/Chamith2003/authdock
 
 go 1.25.0
 

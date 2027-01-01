@@ -1,6 +1,16 @@
 # HTTP contract
 
-GET /healthz and GET /readyz run. The remaining 32 operations are planned. The separate OpenID provider will expose its own discovery and protocol endpoints. Tenant paths are selectors. Verify the user, tenant, active session, target API and live privileges server-side.
+The [HTTP server](../cmd/api/routes.go) implements only `GET /healthz` and `GET /readyz`. These are the two operations marked `x-implemented: true` in the [OpenAPI document](../api/authdock.openapi.yaml). The other 32 of 34 operations are planned. Access and response codes for those routes describe intended behavior.
+
+| Identifier | Scope |
+|---|---|
+| `v0.1.0-alpha.1` | Proposed repository release for the M1–M5 backend foundation |
+| `0.3.0` | Design revision in `info.version` of the management contract, written using OpenAPI 3.0.3 |
+| `/v1` | Planned URL prefix for the first major management API. Both existing probes are unversioned. |
+
+Internal provisioning, lifecycle and invitation services do not expose HTTP routes. In particular, tenant creation and invitation issuance are separate transactions today. The planned `POST /v1/tenants` combines them. Future handlers must verify the identity, tenant, session, API audience and current privileges. Tenant paths are selectors. OpenID Connect protocol endpoints remain outside this contract.
+
+## Operations
 
 | Verb | Path | Access | Success | Purpose |
 |---|---|---|---|---|

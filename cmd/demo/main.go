@@ -2,9 +2,10 @@
 package main
 
 import (
-	"example.com/authdock/internal/access"
 	"fmt"
 	"os"
+
+	"github.com/Chamith2003/authdock/internal/access"
 )
 
 const mail = "chamith@example.com"

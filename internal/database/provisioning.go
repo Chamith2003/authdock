@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"example.com/authdock/internal/database/internal/dbgen"
-	"example.com/authdock/internal/platform"
+	"github.com/Chamith2003/authdock/internal/database/internal/dbgen"
+	"github.com/Chamith2003/authdock/internal/platform"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
