@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"example.com/authdock/internal/config"
+	"github.com/Chamith2003/authdock/internal/config"
 )
 
 func TestApplicationRepository(t *testing.T) {

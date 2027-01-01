@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"example.com/authdock/internal/database/internal/dbgen"
+	"github.com/Chamith2003/authdock/internal/database/internal/dbgen"
 	"github.com/jackc/pgx/v5"
 )
 

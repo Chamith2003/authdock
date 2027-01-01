@@ -6,7 +6,7 @@ import (
 	"errors"
 	"time"
 
-	"example.com/authdock/internal/config"
+	"github.com/Chamith2003/authdock/internal/config"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )

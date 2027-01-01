@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"example.com/authdock/internal/access"
-	"example.com/authdock/internal/config"
+	"github.com/Chamith2003/authdock/internal/access"
+	"github.com/Chamith2003/authdock/internal/config"
 )
 
 func TestAuthorization(t *testing.T) {

@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"example.com/authdock/internal/access"
-	"example.com/authdock/internal/database/internal/dbgen"
+	"github.com/Chamith2003/authdock/internal/access"
+	"github.com/Chamith2003/authdock/internal/database/internal/dbgen"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 

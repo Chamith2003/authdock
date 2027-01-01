@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"example.com/authdock/internal/access"
-	"example.com/authdock/internal/config"
-	"example.com/authdock/internal/platform"
+	"github.com/Chamith2003/authdock/internal/access"
+	"github.com/Chamith2003/authdock/internal/config"
+	"github.com/Chamith2003/authdock/internal/platform"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
