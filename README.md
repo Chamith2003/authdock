@@ -2,7 +2,7 @@
 
 [![AuthDock Go checks on dev](https://github.com/Chamith2003/authdock/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/Chamith2003/authdock/actions/workflows/ci.yml?query=branch%3Adev)
 
-**Multi-Tenant IAM Backend Foundation** · Development alpha · Proposed release `v0.1.0-alpha.1`
+**Multi-Tenant IAM Backend Foundation** · Development alpha · [`v0.1.0-alpha.1`](https://github.com/Chamith2003/authdock/releases/tag/v0.1.0-alpha.1)
 
 AuthDock is an educational Go and PostgreSQL project exploring how to isolate customer directories and make application-specific authorization decisions. The M1–M5 foundation runs locally with synthetic data. Only two health probes are exposed over HTTP.
 
@@ -82,7 +82,9 @@ For integration work, use a separate disposable `authdock_tx_test` database with
 
 ## Scope and roadmap
 
-The [proposed alpha](CHANGELOG.md) covers M1–M5. The [OpenAPI contract](api/authdock.openapi.yaml) has its own version `0.3.0`. Of 34 operations, only the two probes run. All 32 operations under the planned `/v1` API are design work. See the [route index](docs/ROUTES.md).
+The [first alpha](CHANGELOG.md) covers M1–M5. The [OpenAPI contract](api/authdock.openapi.yaml) has its own version `0.3.0`. Of 34 operations, only the two probes run. All 32 operations under the planned `/v1` API are design work. See the [route index](docs/ROUTES.md).
+
+**M6.1 · Accepted design** — [ADR 0001](docs/adr/0001-trusted-client-routing.md) explains how a future login will select the tenant directory from a registered client ID. The ID alone proves no identity or permission. Routing is not implemented.
 
 Future work includes application and client management, owner acceptance and registration, role administration, authentication, OAuth 2.0, OpenID Connect and tenant-local SSO. Real invitation delivery, container deployment and AWS infrastructure are outside this alpha. Use synthetic data only.
 

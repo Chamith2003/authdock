@@ -4,11 +4,13 @@ The [HTTP server](../cmd/api/routes.go) implements only `GET /healthz` and `GET 
 
 | Identifier | Scope |
 |---|---|
-| `v0.1.0-alpha.1` | Proposed repository release for the M1–M5 backend foundation |
+| `v0.1.0-alpha.1` | Repository release for the M1–M5 backend foundation |
 | `0.3.0` | Design revision in `info.version` of the management contract, written using OpenAPI 3.0.3 |
 | `/v1` | Planned URL prefix for the first major management API. Both existing probes are unversioned. |
 
 Internal provisioning, lifecycle and invitation services do not expose HTTP routes. In particular, tenant creation and invitation issuance are separate transactions today. The planned `POST /v1/tenants` combines them. Future handlers must verify the identity, tenant, session, API audience and current privileges. Tenant paths are selectors. OpenID Connect protocol endpoints remain outside this contract.
+
+The accepted [ADR 0001](adr/0001-trusted-client-routing.md) requires future public registration to verify the client binding. A tenant in a URL cannot establish that binding. Routing remains unimplemented and the HTTP contract is unchanged.
 
 ## Operations
 
