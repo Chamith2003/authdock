@@ -1,6 +1,10 @@
 # Verification scope
 
-The policy demo, HTTP tests and SQL checks can run independently. The Go connectivity test requires a migrated disposable database with the runtime role. See the Windows setup in the README.
+The policy demo, HTTP tests and SQL checks can run independently. The Go connectivity test requires a migrated disposable database with the runtime role. See [Windows setup](SETUP.md).
+
+**Choose the right starting point.** Run the [offline checks](../CONTRIBUTING.md#local-checks) for a quick review. For a fresh disposable test installation, follow [tenant transactions](#tenant-transactions-on-windows-11), [authorization](#authorization-on-windows-11), [provisioning](#tenant-provisioning-on-windows-11), [lifecycle](#tenant-lifecycle-on-windows-11) and [invitations](#initial-owner-invitations-m53) in order. Complete installation through 006 before running the combined suite.
+
+For a fully installed instance, go straight to [repeatable verification](#2-repeatable-verification). It writes synthetic fixtures. Use the registered **instance UUID** for the runner, then the new **run UUID** from each successful execution for [independent audit checks](#run-and-inspect).
 
 | Command or check | Evidence | Limitation |
 |---|---|---|
@@ -21,7 +25,7 @@ The policy demo, HTTP tests and SQL checks can run independently. The Go connect
 
 ## Check sqlc and repository unit tests
 
-Use [the pinned Windows generator](../README.md#6-install-sqlc-on-windows-11-x64) from the project root. To check a pull request, run the consistency check before regenerating anything.
+Use [the pinned Windows generator](SETUP.md#6-install-sqlc-on-windows-11-x64) from the project root. To check a pull request, run the consistency check before regenerating anything.
 
 ```powershell
 $sqlc = ".\bin\sqlc-$((Get-Content -Raw .sqlc-version).Trim())\sqlc.exe"
@@ -38,7 +42,7 @@ The unit tests inject a small DBTX stand-in and execute the generated method. Th
 
 ## Tenant transactions on Windows 11
 
-Use a separate PowerShell window in the project root. These commands assume the [local cluster from the README](../README.md#1-create-an-isolated-local-postgresql-instance-once) and its existing `authdock_runtime` login. PostgreSQL roles are cluster-wide, so do not rerun `db/runtime.sql` for the second database. Start the dedicated instance if it is stopped.
+Use a separate PowerShell window in the project root. These commands assume the [dedicated local cluster](SETUP.md#1-create-an-isolated-local-postgresql-instance-once) and its existing `authdock_runtime` login. PostgreSQL roles are cluster-wide, so do not rerun `db/runtime.sql` for the second database. Start the dedicated instance if it is stopped.
 
 ```powershell
 $env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
@@ -182,11 +186,11 @@ Both counts should be zero. Inside the transaction expect three hotel grants (`r
 
 ## Tenant provisioning on Windows 11
 
-Use the disposable `authdock_tx_test` database on the README's **dedicated local cluster**. Start from the completed M4 fixture with the cancellation grant restored. For a fresh setup, follow [tenant transactions](#tenant-transactions-on-windows-11) through the repository grant and [authorization](#authorization-on-windows-11) through fixture step 2. Keep all fixture scripts away from development and production databases. Roles are cluster-wide. Never install the test login on a cluster with real provisioning access.
+Use the disposable `authdock_tx_test` database on the [dedicated local cluster](SETUP.md). Start from the completed M4 fixture with the cancellation grant restored. For a fresh setup, follow [tenant transactions](#tenant-transactions-on-windows-11) through the repository grant and [authorization](#authorization-on-windows-11) through fixture step 2. Keep all fixture scripts away from development and production databases. Roles are cluster-wide. Never install the test login on a cluster with real provisioning access.
 
 ### 1. Check local sources
 
-Use a new PowerShell window at the repository root. Install the [pinned generator](../README.md#6-install-sqlc-on-windows-11-x64) if needed. Expect v1.32.0 and no formatting or generator differences.
+Use a new PowerShell window at the repository root. Install the [pinned generator](SETUP.md#6-install-sqlc-on-windows-11-x64) if needed. Expect v1.32.0 and no formatting or generator differences.
 
 ```powershell
 git status --short --branch
@@ -306,7 +310,7 @@ if ($LASTEXITCODE) { throw 'Inspect the disposable database before proceeding' }
 
 **Existing M5.2 database** — if 003 and the lifecycle login are already installed, skip the M5.1 block. Keep all existing test passwords and fixtures. Apply 004 once if the constraint is missing, then register the disposable database once if the marker is absent. Each file has its own transaction. Resume at the first unapplied step after a failure.
 
-**Fresh database or M5.1 upgrade** — for a fresh database follow the README cluster setup, the tenant transaction and application grant instructions above, authorization through step 2 and tenant provisioning through step 2. Return here and re-create `$adminArgs` as shown above. For an M5.1 database start with these commands if 003 and the lifecycle role setup are absent. Restore the M4 cancellation grant first if you removed it manually.
+**Fresh database or M5.1 upgrade** — for a fresh database follow the [cluster setup](SETUP.md), the tenant transaction and application grant instructions above, authorization through step 2 and tenant provisioning through step 2. Return here and re-create `$adminArgs` as shown above. For an M5.1 database start with these commands if 003 and the lifecycle role setup are absent. Restore the M4 cancellation grant first if you removed it manually.
 
 ```powershell
 psql @adminArgs -f db/migrations/003_tenant_lifecycle.sql -f db/check.sql
@@ -333,7 +337,7 @@ if ($LASTEXITCODE) { throw 'Disposable instance registration failed' }
 
 ### 2. Repeatable verification
 
-**Complete the [M5.3 upgrade](#initial-owner-invitations-m53) before running this combined suite.** Use a new PowerShell window without integration flags. Install [sqlc v1.32.0](../README.md#6-install-sqlc-on-windows-11-x64) and a supported C compiler for Windows race detection. Use a child process because the runner clears inherited PostgreSQL, database and test environment variables.
+**Complete the [M5.3 upgrade](#initial-owner-invitations-m53) before running this combined suite.** Use a new PowerShell window without integration flags. Install [sqlc v1.32.0](SETUP.md#6-install-sqlc-on-windows-11-x64) and a supported C compiler for Windows race detection. Use a child process because the runner clears inherited PostgreSQL, database and test environment variables.
 
 ```powershell
 $env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
@@ -355,6 +359,9 @@ go test -count=1 -race '-ldflags=-linkmode=external' -cover ./...
 if ($LASTEXITCODE) { throw 'Offline tests failed' }
 go run ./cmd/demo
 if ($LASTEXITCODE) { throw 'Authorization demo failed' }
+powershell.exe -NoProfile -File .\db\test\check_lifecycle_credentials.ps1
+if ($LASTEXITCODE) { throw 'Credential checks failed' }
+$env:OWNER_INVITATION_TTL = '24h'
 powershell.exe -NoProfile -File .\db\test\run_lifecycle.ps1 -Port 55432 -InstanceId $instance
 if ($LASTEXITCODE) { throw 'Full verification failed' }
 go tool cover '-func=coverage.out'
@@ -530,7 +537,7 @@ FROM pg_roles WHERE rolname IN ('authdock_runtime','authdock_test_provisioner',
 
 For `pause`, the independent audit check requires three suspensions and two reactivations with no other lifecycle actions. For `timeout`, the suspension and reactivation timestamps must straddle the invitation deadline. The Go tests cover cancellation before persistence, rollback after a real uncommitted mutation, and cancellation immediately after a simulated commit or during the callback.
 
-The synthetic delivery callback is synchronous. It checks persistence using another connection after commit, then discards the secret. These tests do not exercise production identity verification, external delivery, real recipient ownership or invitation consumption. See the [security and acceptance requirements](../README.md#initial-tenant-owner-invitations-m53).
+The synthetic delivery callback is synchronous. It checks persistence using another connection after commit, then discards the secret. These tests do not exercise production identity verification, external delivery, real recipient ownership or invitation consumption. See the [security and acceptance requirements](ARCHITECTURE.md#initial-tenant-owner-invitations-m53).
 
 ## Before the first live demonstration
 
