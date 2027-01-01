@@ -1,118 +1,94 @@
-# AuthDock | Approach B
+# AuthDock
 
-An educational Go and PostgreSQL starter for independent organization accounts. In the example, chamith@example.com resolves to U001 in ABC Hotels and U002 in the university. The two accounts may use different credentials. U001 has a manager role for reservations and read-only access to reports. T003 is a second hotel using the same API.
+[![AuthDock Go checks on dev](https://github.com/Chamith2003/authdock/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/Chamith2003/authdock/actions/workflows/ci.yml?query=branch%3Adev)
 
-## Start on Windows 11
+**Multi-Tenant IAM Backend Foundation** · Development alpha · Proposed release `v0.1.0-alpha.1`
 
-Use Go 1.25 or newer and PostgreSQL 15+ with its command-line tools. These examples use PostgreSQL 18 and Windows PowerShell. Open PowerShell in the project root. The authorization demo and ordinary tests work without a database. The live connectivity test skips until explicitly enabled.
+AuthDock is an educational Go and PostgreSQL project exploring how to isolate customer directories and make application-specific authorization decisions. The M1–M5 foundation runs locally with synthetic data. Only two health probes are exposed over HTTP.
+
+## Why independent identities?
+
+A hotel manager might also be a university student using the same email address. Who can cancel a hotel booking? Looking up the address alone cannot answer that question.
+
+AuthDock uses **Approach B, independent identity per tenant**. Each account belongs to one directory. The same email can identify a different account in another directory. Within the hotel, the manager can have a reservations role and read-only reporting access. A university membership grants no hotel permissions. The demo walks through these decisions.
+
+## Quick start
+
+From the repository root in a fresh Windows PowerShell session, use Go 1.25 or newer. Leave database test flags unset. The generated queries are checked in, so this path needs neither PostgreSQL nor sqlc.
 
 ```powershell
-go version
 go mod download
-go test ./...
+go test -count=1 ./...
 go run ./cmd/demo
 ```
 
-Expect `12/12 checks passed`. A PASS followed by false is an expected refusal.
+Expect `12/12 checks passed`. A `PASS` with `false` means the policy correctly denied access. The ordinary test run skips nine opt-in database suites.
 
-### 1. Create an isolated local PostgreSQL instance once
+## What runs today
 
-Use an ordinary, non-administrator PowerShell window. This creates a dedicated development cluster outside the repository on port 55432, separate from any Windows PostgreSQL service. Adjust the PostgreSQL installation path for your version. Use a fresh directory and a free port. Stop if a command fails. Never use an existing deployment for these checks.
+| Area | Implemented |
+|---|---|
+| Local API | Environment validation, structured logs, bounded database pings, graceful shutdown and recovery after database outages |
+| Tenant data | Pooled connections, transaction-local tenant context, forced row-level security (RLS) and sqlc queries |
+| Application authorization | Tenant-scoped application lookup and fresh permission resolution using account, application and membership state |
+| Internal platform services | Create, look up, rename, suspend and reactivate tenants. Issue, inspect, revoke and reissue initial owner invitations. Commit audited changes atomically. |
 
-```powershell
-$env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
-$data = Join-Path $env:LOCALAPPDATA 'AuthDock\pg-dev'
-$env:DB_PORT = '55432'
-initdb -D $data -U postgres -A scram-sha-256 -W -E UTF8 --no-locale
-pg_ctl -D $data -l "$data\server.log" -o "-h 127.0.0.1 -p $env:DB_PORT" -w start
-createdb -h 127.0.0.1 -p $env:DB_PORT -U postgres authdock_dev
-psql -X -h 127.0.0.1 -p $env:DB_PORT -U postgres -d authdock_dev -v ON_ERROR_STOP=1 -f db/migrations/001_approach_b.sql -f db/check.sql -f db/runtime.sql -c '\password authdock_runtime'
+The platform services run through injected dependencies in tests. They have no operator login or public management routes. The demo uses in-memory fixtures.
+
+```mermaid
+flowchart LR
+    API["Local HTTP server"] --> Live["GET /healthz"]
+    API --> Ready["GET /readyz"]
+    Ready -->|Ping| Pool["Runtime pool"]
+    Pool --> PG[("PostgreSQL")]
+    Tests["Integration tests"] --> Access["Application authorization"]
+    Access --> Tx["Tenant transaction"]
+    Tx --> Pool
+    Tests --> Platform["Internal platform services"]
+    Platform --> Roles["Separate restricted pools"]
+    Roles -->|Audited functions| PG
 ```
 
-Choose the **administrator password** at the `initdb` prompt. Use it for `createdb` and the initial `psql` connection. At the final two prompts choose a **different runtime password** for `authdock_runtime`. The psql password command keeps it out of shell history. Never enter either password directly into a command or commit it.
+**Stack** · Go `net/http` and `slog`, pgx/v5 and pgxpool, PostgreSQL 15+, [pinned sqlc](.sqlc-version), PowerShell and [GitHub Actions](.github/workflows/ci.yml).
 
-The migration creates the 14 tables and permission view. The isolation check creates a temporary probe role with broad test grants, prints PASS and rolls back its fixtures and grants. Only `db/check.sql` is repeatable. The separate [runtime script](db/runtime.sql) creates a cluster-wide login and grants CONNECT without application table grants. Use a fresh dedicated cluster with default PostgreSQL 15+ schema permissions. Review any pre-existing PUBLIC privileges separately.
+## Run the local API
 
-On later runs, set the first three variables above and use the same `pg_ctl ... start` command if the instance is stopped. Skip initialization, database creation, migration and role setup.
+1. Follow [Windows setup](docs/SETUP.md#1-create-an-isolated-local-postgresql-instance-once) to create a dedicated loopback cluster. The minimal `authdock_dev` setup applies migration 001, checks isolation and creates the restricted `authdock_runtime` login.
+2. [Set the process environment](docs/SETUP.md#2-configure-the-api-and-run-the-live-test), including `DB_PORT` and a hidden prompt for `DB_PASSWORD`. The API does not load [.env.example](.env.example). Run `go run ./cmd/api` in that shell.
+3. In a second window use `curl.exe -i http://127.0.0.1:8080/healthz` and `curl.exe -i http://127.0.0.1:8080/readyz`.
 
-### 2. Configure the API and run the live test
-
-[.env.example](.env.example) documents process environment variables. Go reads them from PowerShell and does not load a file automatically. Both listeners in this example use loopback. The API connects to 127.0.0.1 as `authdock_runtime`, requires SCRAM password authentication and uses local TCP without TLS. Keep this setup local.
-
-| Variable | Default | Valid values |
+| HTTP endpoint | What it checks | Expected status |
 |---|---|---|
-| DB_PASSWORD | Required | Nonblank runtime password |
-| DB_NAME | authdock_dev | 1–63 ASCII letters, digits or underscores, starting with a letter or underscore |
-| DB_PORT | 5432 | 1–65535, use 55432 for the dedicated instance |
-| HTTP_PORT | 8080 | 1–65535, different from DB_PORT |
-| DB_MAX_CONNS | 5 | 1–100 connections per process |
-| DB_CONNECT_TIMEOUT | 3s | Positive duration up to 10s for dialing and separately for the role check |
-| DB_PING_TIMEOUT | 2s | Positive duration up to 5s for the entire readiness request's database work |
+| `GET /healthz` | HTTP process can respond | 200 even during a database outage |
+| `GET /readyz` | Runtime pool can ping PostgreSQL within the deadline | 200 on success, 503 on failure or timeout |
 
-The pool opens connections on demand, keeps a minimum of zero, retires idle connections after five minutes and limits connection lifetime to one hour. Each new connection checks for elevated role attributes, role memberships, database or public schema creation privileges and ownership of public relations. No tenant queries run.
+Readiness recovers on the next successful ping. It does not verify the schema or grants for business operations.
 
-```powershell
-$env:DB_NAME = 'authdock_dev'
-$env:DB_PORT = '55432'
-$env:DB_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'Runtime password' -AsSecureString)).Password
-$env:AUTHDOCK_TEST_POSTGRES = '1'
-go test -count=1 -v ./internal/database
-Remove-Item Env:AUTHDOCK_TEST_POSTGRES
-go run ./cmd/api
-```
+## Security and verification
 
-Expect PASS for `TestPostgresConnectivity` and a JSON startup log. The password is in the current process environment and inherited by child processes. Keep this shell dedicated to the project. Use Ctrl+C to drain HTTP requests before the pool closes, then run `Remove-Item Env:DB_PASSWORD`.
+Trusted application code must establish the tenant and subject. A UUID, email or request header alone proves no authority. Tenant reads combine explicit filters with PostgreSQL policies. Platform writes use separate credentials and narrowly privileged functions. Invitation delivery receives the secret only after commit. The database stores its digest. See [security guidance](SECURITY.md).
 
-### 3. Check liveness, readiness and recovery
+For integration work, use a separate disposable `authdock_tx_test` database with migrations 001–006 and synthetic fixtures. Follow the [testing guide](docs/TESTING.md) for setup, race detection, privilege checks and independent audit verification. CI runs Go checks and a PostgreSQL 16 job on pushes and pull requests.
 
-Leave the API running. Open a second PowerShell window and run the following commands against **only the dedicated development cluster from step 1**.
+## Repository map
 
-```powershell
-$env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
-$data = Join-Path $env:LOCALAPPDATA 'AuthDock\pg-dev'
-curl.exe -i http://127.0.0.1:8080/healthz
-curl.exe -i http://127.0.0.1:8080/readyz
-pg_ctl -D $data -m fast -w stop
-curl.exe -i http://127.0.0.1:8080/healthz
-curl.exe -i http://127.0.0.1:8080/readyz
-pg_ctl -D $data -l "$data\server.log" -o "-h 127.0.0.1 -p 55432" -w start
-curl.exe -i http://127.0.0.1:8080/readyz
-```
+| Path | Contents |
+|---|---|
+| [cmd/api](cmd/api) · [cmd/demo](cmd/demo) | Local probes and standalone authorization demo |
+| [internal/config](internal/config) · [internal/database](internal/database) | Configuration, pool, transactions, repositories and generated queries |
+| [internal/access](internal/access) · [internal/platform](internal/platform) | Application policies and operator services |
+| [db](db) | Migrations, role grants, query sources and disposable test scripts |
+| [api](api) · [docs](docs) | Management contract and engineering guides |
 
-| State | GET /healthz | GET /readyz |
-|---|---|---|
-| PostgreSQL available | 200 `{"status":"ok"}` | 200 `{"status":"ready"}` |
-| PostgreSQL unavailable | 200 `{"status":"ok"}` | 503 `{"status":"unavailable"}` |
-| PostgreSQL restored | 200 `{"status":"ok"}` | 200 on the next successful ping |
+## Scope and roadmap
 
-Readiness checks connectivity on every request. It does not check migrations or application data. A missing password or malformed setting stops startup with a safe error. A wrong password, missing role, failed role check or unavailable database produces 503 while the API keeps running. Correcting process environment values requires restarting the API. After testing, stop the dedicated database with `pg_ctl -D $data -m fast -w stop`.
+The [proposed alpha](CHANGELOG.md) covers M1–M5. The [OpenAPI contract](api/authdock.openapi.yaml) has its own version `0.3.0`. Of 34 operations, only the two probes run. All 32 operations under the planned `/v1` API are design work. See the [route index](docs/ROUTES.md).
 
-### 4. Run development checks
+Future work includes application and client management, owner acceptance and registration, role administration, authentication, OAuth 2.0, OpenID Connect and tenant-local SSO. Real invitation delivery, container deployment and AWS infrastructure are outside this alpha. Use synthetic data only.
 
-```powershell
-gofmt -l cmd internal
-go vet ./...
-go build ./...
-go test -count=1 -cover ./...
-go test -race -cover -ldflags=-linkmode=external ./...
-```
+## Engineering guides
 
-Formatting should print no paths. Race checks require cgo and a supported C compiler. External linking worked with the local Windows MinGW setup. Linux CI uses `go test -race -cover ./...` and runs a separate PostgreSQL 16 job with disposable credentials.
+- [Architecture and trust boundaries](docs/ARCHITECTURE.md) · [Windows setup](docs/SETUP.md) · [Testing](docs/TESTING.md) · [HTTP routes](docs/ROUTES.md)
+- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
-## What works
-
-- The [policy demo](internal/access/policy_test.go) uses trusted fixtures. The Go API uses PostgreSQL only for readiness.
-- [OpenAPI](api/authdock.openapi.yaml) and the [route index](docs/ROUTES.md) cover the two probes and 32 planned operations. The [original guide](docs/AuthDock_Approach_B.pdf) describes the earlier starter and long-term design.
-- Authentication, tenant-scoped Go queries, sqlc, cloud resources and deployment remain future work.
-
-## Design invariants
-
-- Resolve the registered client through an operator-controlled registry. Authenticate the user inside its tenant. Bind every later action to the authenticated subject, target API, session, tenant and current membership. Verify the tenant again on the business object. A path, header, client ID or email match alone proves no access.
-- Use a separate, non-owner, least-privilege application role without superuser or BYPASSRLS rights. For each transaction bind the verified tenant UUID with parameterized set_config('app.tenant_id', $1, true) before any query. Use that transaction, not a second pool connection. The custom setting is trusted application state, not a credential. Keep explicit tenant filters. The schema does not create runtime roles or grants.
-- One trusted issuer, globally unique UUID subjects and one tenant per subject. The demo labels T001 and U001 are readable aliases. An audience can recur in different tenants. Membership roles match both tenant and app. Tenant administrators are a separate relation. An app's manager role cannot grant tenant or operator authority.
-- Registration grants no application access by default. Bootstrap the first owner through a verified one-use invite generated by a separate operator. An authenticated admin must still grant membership and roles. Recheck effective permissions, account and session status for high-impact changes.
-- The external control plane, operator registry, OIDC transactions, refresh rotation, client credentials for confidential clients, recovery email delivery and deployment are future work. Use a maintained provider implementation and review storage semantics before integrating. No production-readiness or security audit is claimed.
-
-## Transition from the shared account plan
-
-This is a new baseline, not an upgrade script. For a new project start in a separate folder and database. For an existing installation, retain a verified backup, map applications to organizations, resolve ambiguous ownership, issue fresh per-tenant subjects and enroll users again, map bookings to the right new subject, revoke prior sessions and verify counts and access in staging. Never auto-merge users by email or copy old password hashes to independent tenants. See the guide for the cutover checklist.
+The [original Approach B engineering guide](docs/AuthDock_Approach_B.pdf) is a historical architecture proposal. Its startup commands and operation counts predate this implementation. Use this README and the current engineering guides above for setup, behavior and scope.

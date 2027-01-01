@@ -12,8 +12,9 @@ import (
 )
 
 type Config struct {
-	HTTPPort int
-	DB       Database
+	OwnerInvitationTTL time.Duration
+	HTTPPort           int
+	DB                 Database
 }
 
 type Database struct {
@@ -73,6 +74,10 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	cfg.DB.PingTimeout, err = time.ParseDuration(value("DB_PING_TIMEOUT", "2s"))
 	if err != nil || cfg.DB.PingTimeout <= 0 || cfg.DB.PingTimeout > 5*time.Second {
 		return Config{}, errors.New("DB_PING_TIMEOUT must be a positive duration up to 5s")
+	}
+	cfg.OwnerInvitationTTL, err = time.ParseDuration(value("OWNER_INVITATION_TTL", "24h"))
+	if err != nil || cfg.OwnerInvitationTTL < time.Second || cfg.OwnerInvitationTTL > 7*24*time.Hour || cfg.OwnerInvitationTTL%time.Second != 0 {
+		return Config{}, errors.New("OWNER_INVITATION_TTL must be whole seconds from 1s through 168h")
 	}
 	return cfg, nil
 }

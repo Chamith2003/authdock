@@ -1,4 +1,4 @@
-// Package access evaluates trusted local data in the AuthDock Approach B demo.
+// Package access evaluates trusted identities and application permissions.
 // No method verifies tokens, consumes client input or authenticates users.
 package access
 

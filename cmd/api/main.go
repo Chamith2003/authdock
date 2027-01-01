@@ -13,8 +13,8 @@ import (
 	"syscall"
 	"time"
 
-	"example.com/authdock/internal/config"
-	"example.com/authdock/internal/database"
+	"github.com/Chamith2003/authdock/internal/config"
+	"github.com/Chamith2003/authdock/internal/database"
 )
 
 func main() {

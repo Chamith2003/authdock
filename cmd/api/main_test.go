@@ -24,6 +24,9 @@ func TestLiveness(t *testing.T) {
 		status       int
 	}{
 		{"GET", "/healthz", 200}, {"POST", "/healthz", 405}, {"GET", "/v1/tenants/t1/me", 404}, {"GET", "/v1/me", 404},
+		{"POST", "/v1/tenants", 404},
+		{"GET", "/v1/tenants/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 404},
+		{"PATCH", "/v1/tenants/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 404},
 	} {
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, httptest.NewRequest(tt.method, tt.path, nil))

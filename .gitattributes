@@ -1,0 +1,3 @@
+# Keep gofmt and sqlc diff consistent across Windows and Linux checkouts.
+*.go text eol=lf
+db/queries/*.sql text eol=lf

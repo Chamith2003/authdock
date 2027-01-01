@@ -11,8 +11,24 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - name: Install pinned sqlc for Linux amd64
+        shell: bash
+        run: |
+          version=$(cat .sqlc-version)
+          dir="$RUNNER_TEMP/sqlc-bin"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 "https://github.com/sqlc-dev/sqlc/releases/download/v$version/sqlc_${version}_linux_amd64.tar.gz" -o "$dir/sqlc.tar.gz"
+          echo "5e7d5d0b13627b92b57f742a7ffeec3bcbf55ffbd99d7df3b70db4a38546fd91  $dir/sqlc.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/sqlc.tar.gz" -C "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+      - run: sqlc version
+      - run: sqlc compile
+      - run: sqlc diff
       - name: Check formatting
         run: test -z "$(gofmt -l cmd internal)"
+      - name: Check lifecycle credential validation
+        shell: pwsh
+        run: ./db/test/check_lifecycle_credentials.ps1
       - run: go vet ./...
       - run: go test -race -cover ./...
       - run: go build ./...
@@ -23,33 +39,112 @@ jobs:
       db:
         image: postgres:16
         env:
-          POSTGRES_DB: authdock_test
+          POSTGRES_DB: authdock_tx_test
           # The container reads a fresh random value. Admin setup uses its local socket.
           POSTGRES_PASSWORD_FILE: /proc/sys/kernel/random/uuid
         ports:
           - 5432/tcp
         options: >-
-          --health-cmd "pg_isready -U postgres -d authdock_test"
+          --health-cmd "pg_isready -U postgres -d authdock_tx_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - name: Check migration and runtime connectivity in a disposable database
+      - name: Check migrations, isolation, authorization and tenant lifecycle
         env:
           DB_CONTAINER: ${{ job.services.db.id }}
           DB_PORT: ${{ job.services.db.ports[5432] }}
-          DB_NAME: authdock_test
+          DB_NAME: authdock_tx_test
           AUTHDOCK_TEST_POSTGRES: '1'
+          AUTHDOCK_TEST_TENANT_TX: '1'
+          AUTHDOCK_TEST_AUTHORIZATION: '1'
+          AUTHDOCK_TEST_PROVISIONING: '1'
+          AUTHDOCK_TEST_LIFECYCLE: '1'
+          AUTHDOCK_TEST_INVITATIONS: '1'
         shell: bash
         run: |
+          set -euo pipefail
+          for key in "${!PG@}"; do unset "$key"; done
           admin=(docker exec -i "$DB_CONTAINER" psql -X -U postgres -d "$DB_NAME" -v ON_ERROR_STOP=1)
           "${admin[@]}" < db/migrations/001_approach_b.sql
+          "${admin[@]}" < db/migrations/002_tenant_provisioning.sql
+          "${admin[@]}" < db/migrations/003_tenant_lifecycle.sql
+          "${admin[@]}" < db/migrations/004_tenant_name_validation.sql
+          "${admin[@]}" < db/migrations/005_owner_invitations.sql
+          "${admin[@]}" < db/migrations/006_invitation_delivery_email.sql
           "${admin[@]}" < db/check.sql
           "${admin[@]}" < db/runtime.sql
+          "${admin[@]}" < db/test/tenant_transactions.sql
+          "${admin[@]}" < db/test/application_repository.sql
+          "${admin[@]}" < db/authorization_read.sql
+          "${admin[@]}" < db/test/authorization.sql
+          "${admin[@]}" < db/platform_roles.sql
+          "${admin[@]}" < db/provisioning.sql
+          "${admin[@]}" < db/test/provisioning.sql
+          "${admin[@]}" < db/lifecycle_roles.sql
+          "${admin[@]}" < db/lifecycle.sql
+          "${admin[@]}" < db/test/lifecycle.sql
+          "${admin[@]}" < db/invitation_roles.sql
+          "${admin[@]}" < db/invitations.sql
+          AUTHDOCK_TEST_RUN_ID=$(cat /proc/sys/kernel/random/uuid)
+          # The administrator connects over the container socket. Go uses
+          # the randomly published host port and checks the same marker.
+          docker cp db/test "$DB_CONTAINER:/tmp/authdock-tests"
+          admin+=(-v expected_host=socket -v expected_port=5432 -v run_id="$AUTHDOCK_TEST_RUN_ID")
+          AUTHDOCK_TEST_INSTANCE_ID=$("${admin[@]}" -qAt -f /tmp/authdock-tests/mark_disposable.sql)
+          export AUTHDOCK_TEST_RUN_ID AUTHDOCK_TEST_INSTANCE_ID AUTHDOCK_TEST_CONTAINER=1
+          admin+=(-v instance_id="$AUTHDOCK_TEST_INSTANCE_ID")
+          "${admin[@]}" -f /tmp/authdock-tests/preflight.sql
+          "${admin[@]}" -f /tmp/authdock-tests/invitations.sql
+          AUTHDOCK_TEST_INVITER_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$AUTHDOCK_TEST_INVITER_PASSWORD"
+          printf '%s\n%s\n' "$AUTHDOCK_TEST_INVITER_PASSWORD" "$AUTHDOCK_TEST_INVITER_PASSWORD" | "${admin[@]}" -c '\password authdock_test_inviter'
           DB_PASSWORD=$(openssl rand -hex 24)
           echo "::add-mask::$DB_PASSWORD"
           printf '%s\n%s\n' "$DB_PASSWORD" "$DB_PASSWORD" | "${admin[@]}" -c '\password authdock_runtime'
-          export DB_PASSWORD
-          go test -count=1 -v ./internal/database
+          AUTHDOCK_TEST_PROVISIONER_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$AUTHDOCK_TEST_PROVISIONER_PASSWORD"
+          printf '%s\n%s\n' "$AUTHDOCK_TEST_PROVISIONER_PASSWORD" "$AUTHDOCK_TEST_PROVISIONER_PASSWORD" | "${admin[@]}" -c '\password authdock_test_provisioner'
+          AUTHDOCK_TEST_LIFECYCLE_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$AUTHDOCK_TEST_LIFECYCLE_PASSWORD"
+          printf '%s\n%s\n' "$AUTHDOCK_TEST_LIFECYCLE_PASSWORD" "$AUTHDOCK_TEST_LIFECYCLE_PASSWORD" | "${admin[@]}" -c '\password authdock_test_lifecycle'
+          results="$RUNNER_TEMP/database-tests.log"
+          require_passes() {
+            if grep -q -- '--- SKIP:' "$results"; then exit 1; fi
+            for name in "$@"; do
+              grep -q "^[[:space:]]*--- PASS: Test$name " "$results" || exit 1
+            done
+          }
+          database_tests() (
+            export DB_PASSWORD AUTHDOCK_TEST_PROVISIONER_PASSWORD AUTHDOCK_TEST_LIFECYCLE_PASSWORD AUTHDOCK_TEST_INVITER_PASSWORD
+            go test -count=1 -race -cover -v "$@" ./internal/database
+          )
+          database_tests -run '^TestLifecycleDestination$' | tee "$results"
+          require_passes LifecycleDestination
+          "${admin[@]}" -f /tmp/authdock-tests/invitation_privileges.sql
+          "${admin[@]}" -f /tmp/authdock-tests/lifecycle_fixture.sql
+          "${admin[@]}" -f /tmp/authdock-tests/invitation_fixture.sql
+          database_tests | tee "$results"
+          require_passes PostgresConnectivity TenantTransactions ApplicationRepository Authorization Provisioning \
+            LifecycleDestination Lifecycle Lifecycle/serialized_transitions LifecycleRevocation \
+            OwnerInvitations OwnerInvitations/authority,_isolation_and_audit_rollback OwnerInvitations/owner_and_expiry \
+            OwnerInvitations/competing_operations OwnerInvitations/suspension_and_cleanup \
+            OwnerInvitations/expiry_under_lock OwnerInvitations/expiry_during_suspension OwnerInvitations/ordered_conflicts
+          restore_grant() { "${admin[@]}" -v grant_step=restore -f /tmp/authdock-tests/lifecycle_grant.sql; }
+          trap restore_grant EXIT
+          "${admin[@]}" -v grant_step=revoke -f /tmp/authdock-tests/lifecycle_grant.sql
+          (export DB_PASSWORD AUTHDOCK_TEST_LIFECYCLE_PASSWORD AUTHDOCK_TEST_LIFECYCLE=revoked
+           go test -count=1 -race -v -run '^TestLifecycleRevocation$' ./internal/database) | tee "$results"
+          require_passes LifecycleRevocation
+          restore_grant
+          trap - EXIT
+          "${admin[@]}" < db/test/verify_provisioning.sql
+          "${admin[@]}" < db/test/verify_lifecycle.sql
+          "${admin[@]}" -f /tmp/authdock-tests/verify_invitations.sql
+          # Only the disposable cluster administrator can remove a role grant.
+          trap '"${admin[@]}" < db/test/authorization.sql' EXIT
+          "${admin[@]}" -v revoke_cancel=1 < db/test/authorization.sql
+          DB_PASSWORD="$DB_PASSWORD" AUTHDOCK_TEST_AUTHORIZATION=revoked go test -count=1 -race -v -run '^TestAuthorization$' ./internal/database | tee "$results"
+          require_passes Authorization
