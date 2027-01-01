@@ -11,7 +11,8 @@ The policy demo, HTTP tests and SQL checks can run independently. The Go connect
 | AUTHDOCK_TEST_TENANT_TX=1 with TestApplicationRepository | Generated pgx queries on one reused connection, isolation and rollback | Requires the additional column grants below |
 | AUTHDOCK_TEST_AUTHORIZATION=1 or revoked with TestAuthorization | Tenant and application isolation, effective grants, revocation, RLS and role restrictions | Requires the corresponding fixture state |
 | AUTHDOCK_TEST_PROVISIONING=1 with TestProvisioning and db/test/verify_provisioning.sql | Restricted creation, slug conflicts, rollback, deadlines, actor and timestamp | Test-only operator decisions and a separate disposable login |
-| run_lifecycle.ps1 with a registered instance UUID | TestLifecycleDestination, TestLifecycle and both TestLifecycleRevocation phases, fresh M4 decisions, locking, rollback and audit counts | Requires 004 and explicit disposable registration |
+| run_lifecycle.ps1 with a registered instance UUID | TestLifecycleDestination, TestLifecycle and both TestLifecycleRevocation phases, fresh M4 decisions, locking, rollback and audit counts | Requires 006, invitation test setup and explicit disposable registration |
+| AUTHDOCK_TEST_INVITATIONS=1 with the combined runner | TestOwnerInvitations, synthetic delivery, contention and run-specific SQL checks | Requires 006 and the registered test inviter |
 | sqlc compile and sqlc diff | Query analysis against the migration and generated file consistency | No live database or privilege check |
 | go run ./cmd/demo | 12 expected decisions | Synthetic, trusted inputs |
 | db/check.sql | Two tenant contexts on one connection, scoped reads and writes, no context, cross-app assignment, suspension and duplicate email | No live Go connection pool |
@@ -202,7 +203,7 @@ go test -count=1 -v -cover ./...
 go run ./cmd/demo
 ```
 
-Without opt-in flags, expect eight skipped live tests and 12/12 demo checks. Platform unit tests use injected decisions. They cover audience confusion, a missing or malformed operator, absent permission, an unavailable authorizer, input boundaries, normalization and cancellation. The route test expects HTTP 404 for `POST /v1/tenants`.
+Without opt-in flags, expect nine skipped live tests and 12/12 demo checks. Platform unit tests use injected decisions. They cover audience confusion, a missing or malformed operator, absent permission, an unavailable authorizer, input boundaries, normalization and cancellation. The route test expects HTTP 404 for `POST /v1/tenants`.
 
 ### 2. Apply the upgrade once
 
@@ -254,7 +255,7 @@ psql @adminArgs -v "run_id=$runID" -f db/test/verify_provisioning.sql
 if ($LASTEXITCODE) { throw 'Committed state or audit verification failed' }
 ```
 
-Expect the five M1–M5.1 PostgreSQL tests to run. The three lifecycle checks skip until the M5.2 setup below. The administrator check requires the run ID of the first execution. The repeats generate fresh suffixes internally. Eight calls contest one slug, with one success and seven conflicts. An audit constraint rejects the first attempt at the retry slug. The next call with a different operator must succeed. A held unique index entry makes another request time out. The [administrator check](../db/test/verify_provisioning.sql) verifies persisted state after Go exits, including the absence of timed-out tenants. CI also reruns the M4 authorization check after revocation.
+Expect the five M1–M5.1 PostgreSQL tests to run. The three lifecycle checks and the invitation suite skip until the combined setup below. The administrator check requires the run ID of the first execution. The repeats generate fresh suffixes internally. Eight calls contest one slug, with one success and seven conflicts. An audit constraint rejects the first attempt at the retry slug. The next call with a different operator must succeed. A held unique index entry makes another request time out. The [administrator check](../db/test/verify_provisioning.sql) verifies persisted state after Go exits, including the absence of timed-out tenants. CI also reruns the M4 authorization check after revocation.
 
 ### 4. Inspect results and privileges manually
 
@@ -332,7 +333,7 @@ if ($LASTEXITCODE) { throw 'Disposable instance registration failed' }
 
 ### 2. Repeatable verification
 
-Use a new PowerShell window without integration flags. Install [sqlc v1.32.0](../README.md#6-install-sqlc-on-windows-11-x64) and a supported C compiler for Windows race detection. Use a child process because the runner clears inherited PostgreSQL, database and test environment variables.
+**Complete the [M5.3 upgrade](#initial-owner-invitations-m53) before running this combined suite.** Use a new PowerShell window without integration flags. Install [sqlc v1.32.0](../README.md#6-install-sqlc-on-windows-11-x64) and a supported C compiler for Windows race detection. Use a child process because the runner clears inherited PostgreSQL, database and test environment variables.
 
 ```powershell
 $env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
@@ -362,9 +363,9 @@ powershell.exe -NoProfile -File .\db\test\run_lifecycle.ps1 -Port 55432 -Instanc
 if ($LASTEXITCODE) { throw 'Generated query coverage failed' }
 ```
 
-Enter three distinct restricted passwords in prompt order (runtime, provisioner, lifecycle), followed by the administrator password. The runner validates the inputs, checks the administrator destination in a read-only transaction and verifies all three restricted SCRAM connections against the same instance. It pins both libpq host parameters to IPv4 loopback and clears inherited settings including PGHOSTADDR, PGHOST, PGSERVICE, PGSERVICEFILE, PGOPTIONS, PGPASSFILE and PGPASSWORD. Only psql receives the administrator password. Restricted passwords are scoped to the database test commands and removed in finally blocks. Keep the machine trusted because environment variables can be visible to other processes with sufficient privileges.
+Enter five distinct passwords in prompt order (runtime, provisioner, lifecycle, inviter, postgres). Empty, whitespace-only and duplicate passwords are rejected using case-sensitive comparisons before any external commands. The runner validates the inputs, checks the administrator destination in a read-only transaction and verifies all four restricted SCRAM connections against the same instance. It pins both libpq host parameters to IPv4 loopback and clears inherited settings including PGHOSTADDR, PGHOST, PGSERVICE, PGSERVICEFILE, PGOPTIONS, PGPASSFILE and PGPASSWORD. Only psql receives the administrator password. Restricted passwords are scoped to the database test commands and removed in finally blocks. Keep the machine trusted because environment variables can be visible to other processes with sufficient privileges.
 
-The [runner](../db/test/run_lifecycle.ps1) checks eight top-level database tests and the serialized transitions subtest, repeats the revocation check after the independent administrator commit, and requires two SQL PASS notices and a verified run ID. The first execution writes the ignored database profile `coverage.out`. Generated coverage uses a fresh fixture and leaves that profile intact. Repeat the runner for additional verification. Reusing a run ID would reuse mutated fixtures.
+The [runner](../db/test/run_lifecycle.ps1) checks nine top-level integration tests and required concurrency subtests, repeats the revocation check after the independent administrator commit, and executes a rollback-only privilege check and three audit scripts before printing a verified run ID. The first execution writes the ignored database profile `coverage.out`. Generated coverage uses a fresh fixture and leaves that profile intact. Repeat the runner for additional verification. Reusing a run ID would reuse mutated fixtures.
 
 CI registers only its newly created service. Its administrator uses the container socket and the Go tests connect using the published host port. They verify the same UUID and the internal server port 5432. The Windows runner always requires a local TCP marker.
 
@@ -410,8 +411,126 @@ The revocation tenant starts with a committed export grant. Go verifies access a
 
 - A missing marker, wrong instance ID, invalid credential, missing migration or failed connection must stop before seeding. Check the port, cluster, registered UUID and role passwords. Use the administrator's `\password` command only for a role whose password needs changing.
 - Later failures can leave isolated rows for inspection. Use a fresh run ID for retries. After an abrupt interruption during revocation, restore that run's grant with the verified `$adminArgs`, registered `$instance` and interrupted `$runID` using `psql @adminArgs -v "instance_id=$instance" -v "run_id=$runID" -v grant_step=restore -f db/test/lifecycle_grant.sql`. The restoration is idempotent. CI restores the independent M4 cancellation fixture separately.
-- A missing PASS, skipped integration test or missing event fails the runner. Offline tests intentionally skip eight live checks. Keep the administrator out of application tests. Server logs can contain synthetic identifiers from intentionally rejected writes.
+- A missing PASS, skipped integration test or missing event fails the runner. Offline tests intentionally skip nine live checks. Keep the administrator out of application tests. Server logs can contain synthetic identifiers from intentionally rejected writes.
 - These checks cover fresh authorization decisions. Previously resolved principals, tokens and sessions remain outside the check. A lost commit acknowledgement requires trusted reconciliation before any retry. Never replay a write automatically.
+
+## Initial owner invitations (M5.3)
+
+### Install on the registered disposable database
+
+For a fresh database follow the [M5.2 setup](#tenant-lifecycle-on-windows-11) through migration 004, roles and one-time registration. For an existing M5.2 installation reuse the instance UUID you recorded. The combined verification runner now needs the fourth restricted login. CI can install all migrations first and register its service before installing the test-only inviter.
+
+Use the project root in a fresh Windows PowerShell window. Verify the data directory and registered instance UUID independently before making changes. Use a local test administrator only. Never install these test logins on a production cluster or apply the following steps to `authdock_dev`.
+
+```powershell
+$env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
+Get-ChildItem Env: | Where-Object { $_.Name -like 'PG*' } | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
+$port = 55432
+$instance = [guid]::Parse((Read-Host 'Existing disposable instance UUID'))
+$adminArgs = @('-X','-d',"host=127.0.0.1 hostaddr=127.0.0.1 port=$port dbname=authdock_tx_test user=postgres connect_timeout=5",
+    '-v','ON_ERROR_STOP=1','-v',"expected_port=$port",'-v','expected_host=127.0.0.1','-v',"instance_id=$instance")
+psql @adminArgs -f db/test/preflight.sql -c "SELECT current_database(), inet_server_addr(), inet_server_port(), current_setting('data_directory'), to_regclass('public.one_open_owner_invitation') AS migration_005, (SELECT convalidated AND strpos(pg_get_constraintdef(oid),'A-Za-z0-9')>0 FROM pg_constraint WHERE conrelid='public.action_tokens'::regclass AND conname='action_token_purpose_fields') AS migration_006, to_regclass('authdock_test.invitation_cases') AS test_setup"
+if ($LASTEXITCODE) { throw 'Destination check failed' }
+```
+
+The read-only preflight ends in ROLLBACK. On a first upgrade from 004 all three installation indicators should be empty. For a completed 005 setup, expect the index and invitation_cases table to exist and migration_006 to be false. In that case **run only the 006 block**. If 006 is true and test setup exists, go directly to verification. Never repeat registration, role installation or earlier migrations on a completed installation. Apply the following files once. Each file has its own transaction. After a partial installation inspect the database and resume at the first unapplied file. Migrations 001–004 remain unchanged. The first new file validates existing rows and takes table locks. The previous product did not issue invitations. If the database already contains legacy user-bound `owner_invite` rows, migration 005 aborts. Preserve that data for an explicit owner review and conversion plan. Do not silently change a user's identity or remove an existing credential.
+
+```powershell
+psql @adminArgs -f db/test/preflight.sql -f db/migrations/005_owner_invitations.sql
+if ($LASTEXITCODE) { throw 'Migration 005 failed' }
+```
+
+**Upgrade from 005 or continue fresh installation.** Migration 006 validates the widened ASCII constraint under a table lock. It leaves all existing rows, token digests, grants and audit references intact. Previously lowercased recipients cannot be reconstructed. Reissue uses the stored address exactly. Verify uncertain legacy addresses before real delivery.
+
+```powershell
+psql @adminArgs -f db/test/preflight.sql -f db/migrations/006_invitation_delivery_email.sql
+if ($LASTEXITCODE) { throw 'Migration 006 failed' }
+```
+
+**Only for a new setup without invitation roles, grants and test login**, finish installation.
+
+```powershell
+psql @adminArgs -f db/test/preflight.sql -f db/invitation_roles.sql -f db/invitations.sql
+if ($LASTEXITCODE) { throw 'Invitation role or capability setup failed' }
+psql @adminArgs -f db/test/invitations.sql
+if ($LASTEXITCODE) { throw 'Test-only invitation setup failed' }
+psql @adminArgs -c '\password authdock_test_inviter'
+if ($LASTEXITCODE) { throw 'Check the inviter password' }
+```
+
+Choose a fourth restricted password distinct from the administrator and all other logins. The cluster roles are non-login roles. The final test script alone creates the login, grants marker access, and creates a mapping and a protected proof view limited to these synthetic cases. The view compares a second hash of the stored digest with a fingerprint computed during delivery. Ordinary platform credentials have no access to that test schema. Never use real email addresses in the tests.
+
+### Run and inspect
+
+Run the [complete quality checks](#2-repeatable-verification) from the project root. To repeat only the live suite and coverage, use the same window as the preflight. The default lifetime is 24h. Use the default for the race suite so operator input and machine speed do not affect validity. The credential check uses synthetic hidden prompts and rejects duplicates before any database or Go command. The rollback-only privilege check switches to each actual role on a registered instance. The expiry cases use a short dedicated TTL and wait for a database timestamp with bounded contexts. Blocking is verified through `pg_blocking_pids`.
+
+```powershell
+powershell.exe -NoProfile -File .\db\test\check_lifecycle_credentials.ps1
+if ($LASTEXITCODE) { throw 'Credential checks failed' }
+$env:OWNER_INVITATION_TTL = '24h'
+powershell.exe -NoProfile -File .\db\test\run_lifecycle.ps1 -Port $port -InstanceId $instance
+if ($LASTEXITCODE) { throw 'Full verification failed' }
+go tool cover '-func=coverage.out'
+if ($LASTEXITCODE) { throw 'Coverage report failed' }
+powershell.exe -NoProfile -File .\db\test\run_lifecycle.ps1 -Port $port -InstanceId $instance -GeneratedCoverage
+if ($LASTEXITCODE) { throw 'Generated query checks failed' }
+```
+
+Each invocation uses a new run UUID. Expect the eight M1–M5.2 checks, `TestOwnerInvitations`, the second committed M5.2 revocation phase, one rollback-only privilege PASS and three run-specific audit PASS notices. No required live test may skip. M5.3 adds ten fixtures independent of the three M5.2 tenants. An issuance request waits for a real row lock, then observes the committed suspension. For reissue versus revoke one request wins, and the other receives a stale-ID conflict.
+
+| M5.3 fixture | Issued | Reissued | Revoked | Other events |
+|---|---:|---:|---:|---|
+| basic | 1 | 1 | 1 | None. Deliberate audit failures leave no event. |
+| other | 1 | 1 | 0 | None. Includes operator recovery after delivery failure. |
+| owned | 0 | 0 | 0 | Seeded administrator blocks enrollment. |
+| expired | 1 | 0 | 0 | Eight issuers compete after a seeded expiry. |
+| race | 1 | 1 | 1 | Eight contenders per operation. |
+| mixed | 1 | 0 or 1 | 1 or 0 | Exactly one of reissue and revoke wins. |
+| pause | 1 | 0 | 1 | Three suspensions and two reactivations. |
+| wait | 2 | 0 | 0 | Expiration while blocked, followed by a fresh issue. |
+| timeout | 1 | 0 | 0 | Reissue blocked behind suspension, expiry before reactivation. |
+| ordered | 2 | 1 | 1 | Both orderings of revoke versus reissue. |
+
+Expect 20 invitation events and seven lifecycle actions in these fixtures. With the 21 original lifecycle events and three provisioning events, the combined verification accounts for 51 platform events per run. The data is retained in the disposable database for inspection. The `ordered` fixture ends with one open replacement after its first issuance was revoked. The `wait` fixture retires its first issuance after expiration. The `timeout` fixture has an expired row without a retirement timestamp. An open row alone does not prove usability.
+
+Use the persistent **instance** UUID only for `-InstanceId` and the administrator destination guard. Copy the **run** UUID from the final `Verified run ID =` line of the desired execution. Every call, including generated coverage, has its own run. Previous seven-case runs do not satisfy the new ten-case checks. To find candidate run IDs on the verified instance after closing PowerShell, rebuild `$adminArgs` above and list current-format runs. A matching ID alone does not verify success.
+
+```powershell
+psql @adminArgs -f db/test/preflight.sql -c "SELECT c.run_id, max(t.created_at) AS created FROM authdock_test.invitation_cases c JOIN public.tenants t ON t.id=c.tenant_id GROUP BY c.run_id HAVING count(*)=10 ORDER BY created DESC LIMIT 10"
+if ($LASTEXITCODE) { throw 'Run lookup failed' }
+psql @adminArgs -f db/test/invitation_privileges.sql
+if ($LASTEXITCODE) { throw 'Privilege regression failed' }
+```
+
+Repeat the administrator verification with a **run** UUID from a successful invocation. Query only non-secret fields. The SQL checks the operator, event links, timestamps, disposition, absence of new accounts and grants, and the digest length. Passing an unrelated fresh UUID must fail. Check that only the test inviter among the four restricted logins can execute the function and that all four have no direct token writes.
+
+```powershell
+$runID = [guid]::Parse((Read-Host 'Verified run UUID'))
+psql @adminArgs -v "run_id=$runID" -f db/test/verify_provisioning.sql -f db/test/verify_lifecycle.sql -f db/test/verify_invitations.sql
+if ($LASTEXITCODE) { throw 'Run-specific checks failed' }
+psql @adminArgs -v "run_id=$runID"
+```
+
+In psql run the following read-only inspection.
+
+```sql
+SELECT c.scenario, e.action, count(e.id)
+FROM authdock_test.invitation_cases c
+LEFT JOIN platform.audit_events e ON e.tenant_id=c.tenant_id
+WHERE c.run_id=:'run_id'::uuid
+GROUP BY c.scenario,e.action ORDER BY c.scenario,e.action;
+
+SELECT rolname, has_function_privilege(oid,
+    'platform.owner_invitation(uuid,uuid,text,uuid,text,bytea,integer)','EXECUTE') AS can_invite,
+    has_any_column_privilege(oid,'public.action_tokens','INSERT,UPDATE') AS direct_write
+FROM pg_roles WHERE rolname IN ('authdock_runtime','authdock_test_provisioner',
+    'authdock_test_lifecycle','authdock_test_inviter') ORDER BY rolname;
+\q
+```
+
+For `pause`, the independent audit check requires three suspensions and two reactivations with no other lifecycle actions. For `timeout`, the suspension and reactivation timestamps must straddle the invitation deadline. The Go tests cover cancellation before persistence, rollback after a real uncommitted mutation, and cancellation immediately after a simulated commit or during the callback.
+
+The synthetic delivery callback is synchronous. It checks persistence using another connection after commit, then discards the secret. These tests do not exercise production identity verification, external delivery, real recipient ownership or invitation consumption. See the [security and acceptance requirements](../README.md#initial-tenant-owner-invitations-m53).
 
 ## Before the first live demonstration
 

@@ -10,6 +10,7 @@ import (
 	"example.com/authdock/internal/access"
 	"example.com/authdock/internal/config"
 	"example.com/authdock/internal/platform"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -32,24 +33,32 @@ func TestLifecycleDestination(t *testing.T) {
 	defer runtime.Close()
 	provisioner := provisioningPool(t, ctx, cfg.DB)
 	lifecycle := lifecyclePool(t, ctx, cfg.DB, 1)
+	inviter := invitationPool(t, ctx, cfg.DB, 1)
 	for role, pool := range map[string]*pgxpool.Pool{
 		"authdock_runtime": runtime, "authdock_test_provisioner": provisioner, "authdock_test_lifecycle": lifecycle,
+		"authdock_test_inviter": inviter,
 	} {
-		var ok bool
-		// CI publishes a dynamic host port. Inside the container the server
-		// listens on 5432, and its local administrator uses a Unix socket.
-		err := pool.QueryRow(ctx, `SELECT current_database()='authdock_tx_test'
+		checkTestDestination(t, ctx, role, pool, cfg.DB.Port)
+	}
+	checkLifecyclePrivileges(t, ctx, lifecycle, runtime, provisioner)
+	checkInvitationPrivileges(t, ctx, inviter)
+}
+
+func checkTestDestination(t *testing.T, ctx context.Context, role string, pool *pgxpool.Pool, port int) {
+	t.Helper()
+	var ok bool
+	// CI publishes a dynamic host port. Inside the container the server
+	// listens on 5432, and its local administrator uses a Unix socket.
+	err := pool.QueryRow(ctx, `SELECT current_database()='authdock_tx_test'
 			AND current_user=$1 AND session_user=current_user AND id=$2::uuid
 			AND inet_server_port()=server_port
 			AND CASE WHEN $3::boolean THEN endpoint='socket' AND server_port=5432
 				ELSE endpoint='127.0.0.1' AND inet_server_addr()=inet '127.0.0.1' AND server_port=$4 END
 			FROM authdock_test.instance`, role, os.Getenv("AUTHDOCK_TEST_INSTANCE_ID"),
-			os.Getenv("AUTHDOCK_TEST_CONTAINER") == "1", cfg.DB.Port).Scan(&ok)
-		if err != nil || !ok {
-			t.Fatalf("check disposable destination and login for %s", role)
-		}
+		os.Getenv("AUTHDOCK_TEST_CONTAINER") == "1", port).Scan(&ok)
+	if err != nil || !ok {
+		t.Fatalf("check disposable destination and login for %s", role)
 	}
-	checkLifecyclePrivileges(t, ctx, lifecycle, runtime, provisioner)
 }
 
 func scenarioIDs(t *testing.T, ctx context.Context, pool *pgxpool.Pool, run string) (string, string) {
@@ -109,10 +118,21 @@ func compete(t *testing.T, parent context.Context, pool *pgxpool.Pool, waiter in
 	if err := tx.QueryRow(ctx, "SELECT platform.change_tenant($1,$2,$3,NULL)", op.actor, op.target, string(first)).Scan(&result); err != nil || result != want {
 		t.Fatalf("unexpected leading transition for %s", first)
 	}
+	releaseAfterWait(t, ctx, tx, waiter, time.Time{}, func(ctx context.Context) bool {
+		changed, err := second(ctx, op.target)
+		return changed && err == nil
+	})
+}
+
+// Commit the leading transaction only after proving the other backend is
+// blocked by it. An optional database deadline must fall inside the wait.
+func releaseAfterWait(t *testing.T, parent context.Context, tx pgx.Tx, waiter int, expiry time.Time, second func(context.Context) bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
 	done := make(chan bool, 1)
 	go func() {
-		changed, err := second(ctx, op.target)
-		done <- changed && err == nil
+		done <- second(ctx)
 		close(done)
 	}()
 	defer func() { cancel(); <-done }()
@@ -130,8 +150,21 @@ func compete(t *testing.T, parent context.Context, pool *pgxpool.Pool, waiter in
 		default:
 		}
 	}
+	if !expiry.IsZero() {
+		var pending bool
+		if err := tx.QueryRow(ctx, "SELECT clock_timestamp() < $1::timestamptz", expiry).Scan(&pending); err != nil || !pending {
+			t.Fatal("waiter did not block before expiry")
+		}
+		if _, err := tx.Exec(ctx, "SELECT pg_sleep_until($1::timestamptz)", expiry); err != nil {
+			t.Fatal("database expiry deadline")
+		}
+		var crossed bool
+		if err := tx.QueryRow(ctx, "SELECT clock_timestamp() >= $1::timestamptz AND pg_backend_pid()=ANY(pg_blocking_pids($2))", expiry, waiter).Scan(&crossed); err != nil || !crossed {
+			t.Fatal("waiter did not span expiry")
+		}
+	}
 	if err := tx.Commit(ctx); err != nil || !<-done {
-		t.Fatal("competing transition did not commit")
+		t.Fatal("unexpected competing result")
 	}
 }
 

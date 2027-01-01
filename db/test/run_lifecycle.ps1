@@ -29,9 +29,12 @@ function Invoke-TestAdmin {
 
 function Invoke-DatabaseTests([string[]]$Options, [string[]]$Required, [switch]$WithoutProvisioner) {
     try {
-        $env:DB_PASSWORD = $passwords[0]
-        if (!$WithoutProvisioner) { $env:AUTHDOCK_TEST_PROVISIONER_PASSWORD = $passwords[1] }
-        $env:AUTHDOCK_TEST_LIFECYCLE_PASSWORD = $passwords[2]
+        $env:DB_PASSWORD = [System.Net.NetworkCredential]::new('', $passwords[0]).Password
+        if (!$WithoutProvisioner) {
+            $env:AUTHDOCK_TEST_PROVISIONER_PASSWORD = [System.Net.NetworkCredential]::new('', $passwords[1]).Password
+            $env:AUTHDOCK_TEST_INVITER_PASSWORD = [System.Net.NetworkCredential]::new('', $passwords[3]).Password
+        }
+        $env:AUTHDOCK_TEST_LIFECYCLE_PASSWORD = [System.Net.NetworkCredential]::new('', $passwords[2]).Password
         & go.exe test -count=1 -v -race -ldflags=-linkmode=external @Options ./internal/database |
             Tee-Object -Variable results
         if ($LASTEXITCODE -or ($results -match '--- SKIP:')) { throw 'Tests failed or skipped.' }
@@ -40,25 +43,32 @@ function Invoke-DatabaseTests([string[]]$Options, [string[]]$Required, [switch]$
         }
     } finally {
         Remove-Item Env:DB_PASSWORD, Env:AUTHDOCK_TEST_PROVISIONER_PASSWORD,
-            Env:AUTHDOCK_TEST_LIFECYCLE_PASSWORD -ErrorAction SilentlyContinue
+            Env:AUTHDOCK_TEST_LIFECYCLE_PASSWORD, Env:AUTHDOCK_TEST_INVITER_PASSWORD -ErrorAction SilentlyContinue
     }
 }
 
 $passwords = @()
 $adminPassword = $null
 try {
-    foreach ($role in 'authdock_runtime','authdock_test_provisioner','authdock_test_lifecycle') {
-        $secret = Read-Host "Password for $role" -AsSecureString
-        try { $passwords += [System.Net.NetworkCredential]::new('', $secret).Password }
-        finally { $secret.Dispose() }
+    foreach ($role in 'authdock_runtime','authdock_test_provisioner','authdock_test_lifecycle','authdock_test_inviter','postgres') {
+        $passwords += Read-Host "Password for $role" -AsSecureString
     }
-    foreach ($value in $passwords) {
-        if ([string]::IsNullOrWhiteSpace($value)) { throw 'Missing restricted password.' }
+    $adminPassword = $passwords[4]
+    # Keep plaintext comparisons local to this invocation and release them
+    # before launching any subprocess. Passwords remain SecureStrings here.
+    & {
+        $distinct = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        try {
+            foreach ($secret in $passwords) {
+                $value = [System.Net.NetworkCredential]::new('', $secret).Password
+                if ([string]::IsNullOrWhiteSpace($value)) { throw 'Missing database password.' }
+                if (!$distinct.Add($value)) { throw 'All five database roles require different passwords.' }
+            }
+        } finally {
+            $distinct.Clear()
+            $value = $null
+        }
     }
-    if ($passwords[0] -ceq $passwords[1] -or $passwords[0] -ceq $passwords[2] -or
-        $passwords[1] -ceq $passwords[2]) { throw 'The three restricted roles require different passwords.' }
-    $adminPassword = Read-Host 'Password for postgres' -AsSecureString
-    if (!$adminPassword.Length) { throw 'Missing administrator password.' }
     Write-Output "Lifecycle run ID = $runID"
     Invoke-TestAdmin -f db/test/preflight.sql
 
@@ -74,17 +84,23 @@ try {
     $env:AUTHDOCK_TEST_RUN_ID = $runID
     $env:AUTHDOCK_TEST_LIFECYCLE = '1'
     Invoke-DatabaseTests -Options @('-run','^TestLifecycleDestination$') -Required @('LifecycleDestination')
-    Invoke-TestAdmin -f db/test/lifecycle_fixture.sql
+    Invoke-TestAdmin -f db/test/invitation_privileges.sql
+    Invoke-TestAdmin -f db/test/lifecycle_fixture.sql -f db/test/invitation_fixture.sql
 
     $env:AUTHDOCK_TEST_POSTGRES = '1'
     $env:AUTHDOCK_TEST_TENANT_TX = '1'
     $env:AUTHDOCK_TEST_AUTHORIZATION = '1'
     $env:AUTHDOCK_TEST_PROVISIONING = '1'
+    $env:AUTHDOCK_TEST_INVITATIONS = '1'
     $coverage = @('-coverprofile=coverage.out')
     if ($GeneratedCoverage) { $coverage = @('-coverpkg=./internal/database/internal/dbgen') }
     Invoke-DatabaseTests -Options $coverage -Required @('PostgresConnectivity','TenantTransactions',
         'ApplicationRepository','Authorization','Provisioning','LifecycleDestination','Lifecycle',
-        'Lifecycle/serialized_transitions','LifecycleRevocation')
+        'Lifecycle/serialized_transitions','LifecycleRevocation','OwnerInvitations',
+        'OwnerInvitations/authority,_isolation_and_audit_rollback','OwnerInvitations/owner_and_expiry',
+        'OwnerInvitations/competing_operations','OwnerInvitations/suspension_and_cleanup',
+        'OwnerInvitations/expiry_under_lock','OwnerInvitations/expiry_during_suspension',
+        'OwnerInvitations/ordered_conflicts')
 
     try {
         Invoke-TestAdmin -v grant_step=revoke -f db/test/lifecycle_grant.sql
@@ -93,11 +109,11 @@ try {
     } finally {
         Invoke-TestAdmin -v grant_step=restore -f db/test/lifecycle_grant.sql
     }
-    Invoke-TestAdmin -f db/test/verify_provisioning.sql -f db/test/verify_lifecycle.sql
+    Invoke-TestAdmin -f db/test/verify_provisioning.sql -f db/test/verify_lifecycle.sql -f db/test/verify_invitations.sql
     Write-Output "Verified run ID = $runID"
 } finally {
-    if ($adminPassword) { $adminPassword.Dispose() }
-    $passwords = $value = $null
+    foreach ($secret in $passwords) { $secret.Dispose() }
+    $passwords = $adminPassword = $null
     Get-ChildItem Env: | Where-Object { $_.Name -match '^(PG|AUTHDOCK_TEST_|DB_)' } |
         ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
 }

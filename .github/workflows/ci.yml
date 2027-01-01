@@ -26,6 +26,9 @@ jobs:
       - run: sqlc diff
       - name: Check formatting
         run: test -z "$(gofmt -l cmd internal)"
+      - name: Check lifecycle credential validation
+        shell: pwsh
+        run: ./db/test/check_lifecycle_credentials.ps1
       - run: go vet ./...
       - run: go test -race -cover ./...
       - run: go build ./...
@@ -59,6 +62,7 @@ jobs:
           AUTHDOCK_TEST_AUTHORIZATION: '1'
           AUTHDOCK_TEST_PROVISIONING: '1'
           AUTHDOCK_TEST_LIFECYCLE: '1'
+          AUTHDOCK_TEST_INVITATIONS: '1'
         shell: bash
         run: |
           set -euo pipefail
@@ -68,6 +72,8 @@ jobs:
           "${admin[@]}" < db/migrations/002_tenant_provisioning.sql
           "${admin[@]}" < db/migrations/003_tenant_lifecycle.sql
           "${admin[@]}" < db/migrations/004_tenant_name_validation.sql
+          "${admin[@]}" < db/migrations/005_owner_invitations.sql
+          "${admin[@]}" < db/migrations/006_invitation_delivery_email.sql
           "${admin[@]}" < db/check.sql
           "${admin[@]}" < db/runtime.sql
           "${admin[@]}" < db/test/tenant_transactions.sql
@@ -80,6 +86,8 @@ jobs:
           "${admin[@]}" < db/lifecycle_roles.sql
           "${admin[@]}" < db/lifecycle.sql
           "${admin[@]}" < db/test/lifecycle.sql
+          "${admin[@]}" < db/invitation_roles.sql
+          "${admin[@]}" < db/invitations.sql
           AUTHDOCK_TEST_RUN_ID=$(cat /proc/sys/kernel/random/uuid)
           # The administrator connects over the container socket. Go uses
           # the randomly published host port and checks the same marker.
@@ -89,6 +97,10 @@ jobs:
           export AUTHDOCK_TEST_RUN_ID AUTHDOCK_TEST_INSTANCE_ID AUTHDOCK_TEST_CONTAINER=1
           admin+=(-v instance_id="$AUTHDOCK_TEST_INSTANCE_ID")
           "${admin[@]}" -f /tmp/authdock-tests/preflight.sql
+          "${admin[@]}" -f /tmp/authdock-tests/invitations.sql
+          AUTHDOCK_TEST_INVITER_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$AUTHDOCK_TEST_INVITER_PASSWORD"
+          printf '%s\n%s\n' "$AUTHDOCK_TEST_INVITER_PASSWORD" "$AUTHDOCK_TEST_INVITER_PASSWORD" | "${admin[@]}" -c '\password authdock_test_inviter'
           DB_PASSWORD=$(openssl rand -hex 24)
           echo "::add-mask::$DB_PASSWORD"
           printf '%s\n%s\n' "$DB_PASSWORD" "$DB_PASSWORD" | "${admin[@]}" -c '\password authdock_runtime'
@@ -106,15 +118,20 @@ jobs:
             done
           }
           database_tests() (
-            export DB_PASSWORD AUTHDOCK_TEST_PROVISIONER_PASSWORD AUTHDOCK_TEST_LIFECYCLE_PASSWORD
+            export DB_PASSWORD AUTHDOCK_TEST_PROVISIONER_PASSWORD AUTHDOCK_TEST_LIFECYCLE_PASSWORD AUTHDOCK_TEST_INVITER_PASSWORD
             go test -count=1 -race -cover -v "$@" ./internal/database
           )
           database_tests -run '^TestLifecycleDestination$' | tee "$results"
           require_passes LifecycleDestination
+          "${admin[@]}" -f /tmp/authdock-tests/invitation_privileges.sql
           "${admin[@]}" -f /tmp/authdock-tests/lifecycle_fixture.sql
+          "${admin[@]}" -f /tmp/authdock-tests/invitation_fixture.sql
           database_tests | tee "$results"
           require_passes PostgresConnectivity TenantTransactions ApplicationRepository Authorization Provisioning \
-            LifecycleDestination Lifecycle Lifecycle/serialized_transitions LifecycleRevocation
+            LifecycleDestination Lifecycle Lifecycle/serialized_transitions LifecycleRevocation \
+            OwnerInvitations OwnerInvitations/authority,_isolation_and_audit_rollback OwnerInvitations/owner_and_expiry \
+            OwnerInvitations/competing_operations OwnerInvitations/suspension_and_cleanup \
+            OwnerInvitations/expiry_under_lock OwnerInvitations/expiry_during_suspension OwnerInvitations/ordered_conflicts
           restore_grant() { "${admin[@]}" -v grant_step=restore -f /tmp/authdock-tests/lifecycle_grant.sql; }
           trap restore_grant EXIT
           "${admin[@]}" -v grant_step=revoke -f /tmp/authdock-tests/lifecycle_grant.sql
@@ -125,6 +142,7 @@ jobs:
           trap - EXIT
           "${admin[@]}" < db/test/verify_provisioning.sql
           "${admin[@]}" < db/test/verify_lifecycle.sql
+          "${admin[@]}" -f /tmp/authdock-tests/verify_invitations.sql
           # Only the disposable cluster administrator can remove a role grant.
           trap '"${admin[@]}" < db/test/authorization.sql' EXIT
           "${admin[@]}" -v revoke_cancel=1 < db/test/authorization.sql
