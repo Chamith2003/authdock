@@ -32,6 +32,7 @@ Expect `12/12 checks passed`. A `PASS` with `false` means the policy correctly d
 | Tenant data | Pooled connections, transaction-local tenant context, forced row-level security (RLS) and sqlc queries |
 | Application authorization | Tenant-scoped application lookup and fresh permission resolution using account, application and membership state |
 | Internal platform services | Create, look up, rename, suspend and reactivate tenants. Issue, inspect, revoke and reissue initial owner invitations. Commit audited changes atomically. |
+| PostgreSQL client routing on this branch | Reserve client UUIDs, maintain bindings and resolve an eligible tenant and application through an execute-only lookup. No Go or HTTP caller yet. |
 
 The platform services run through injected dependencies in tests. They have no operator login or public management routes. The demo uses in-memory fixtures.
 
@@ -68,7 +69,7 @@ Readiness recovers on the next successful ping. It does not verify the schema or
 
 Trusted application code must establish the tenant and subject. A UUID, email or request header alone proves no authority. Tenant reads combine explicit filters with PostgreSQL policies. Platform writes use separate credentials and narrowly privileged functions. Invitation delivery receives the secret only after commit. The database stores its digest. See [security guidance](SECURITY.md).
 
-For integration work, use a separate disposable `authdock_tx_test` database with migrations 001–006 and synthetic fixtures. Follow the [testing guide](docs/TESTING.md) for setup, race detection, privilege checks and independent audit verification. CI runs Go checks and a PostgreSQL 16 job on pushes and pull requests.
+For integration work, use a separate disposable `authdock_tx_test` database with migrations 001–008 and synthetic fixtures. Use the verified test port and persistent instance UUID. An already activated 007 installation needs [008 only](docs/SETUP.md#upgrade-an-existing-007-installation). Follow the [testing guide](docs/TESTING.md) for setup, race detection, privilege checks and independent audit verification. The [isolated routing test](docs/TESTING.md#postgresql-client-routing-m62) creates and removes its own cluster. CI runs Go checks and a PostgreSQL 16 job on pushes and pull requests.
 
 ## Repository map
 
@@ -84,7 +85,7 @@ For integration work, use a separate disposable `authdock_tx_test` database with
 
 The [first alpha](CHANGELOG.md) covers M1–M5. The [OpenAPI contract](api/authdock.openapi.yaml) has its own version `0.3.0`. Of 34 operations, only the two probes run. All 32 operations under the planned `/v1` API are design work. See the [route index](docs/ROUTES.md).
 
-**M6.1 · Accepted design** — [ADR 0001](docs/adr/0001-trusted-client-routing.md) explains how a future login will select the tenant directory from a registered client ID. The ID alone proves no identity or permission. Routing is not implemented.
+**M6.2 · PostgreSQL client routing** — [ADR 0001](docs/adr/0001-trusted-client-routing.md) records the accepted design. [Migrations 007–008 and activation](docs/SETUP.md#8-install-postgresql-client-routing) implement its database portion after the published alpha. The lookup returns a point-in-time route. It proves no identity or permission. M6.3 will add the Go boundary and M6.4 will verify the integrated behavior.
 
 Future work includes application and client management, owner acceptance and registration, role administration, authentication, OAuth 2.0, OpenID Connect and tenant-local SSO. Real invitation delivery, container deployment and AWS infrastructure are outside this alpha. Use synthetic data only.
 

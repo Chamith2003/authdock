@@ -27,19 +27,22 @@ jobs:
       - name: Check formatting
         run: test -z "$(gofmt -l cmd internal)"
       - name: Check lifecycle credential validation
-        shell: pwsh
-        run: ./db/test/check_lifecycle_credentials.ps1
+        run: |
+          python3 -I db/test/test_routing_tools.py
+          python3 -I db/test/routing_gate.py credentials pwsh -NoProfile -File db/test/check_lifecycle_credentials.ps1
       - run: go vet ./...
       - run: go test -race -cover ./...
       - run: go build ./...
       - run: go run ./cmd/demo
   database:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       db:
         image: postgres:16
         env:
           POSTGRES_DB: authdock_tx_test
+          # Cover initdb's first loopback rule as well as the image's appended host rule.
+          POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
           # The container reads a fresh random value. Admin setup uses its local socket.
           POSTGRES_PASSWORD_FILE: /proc/sys/kernel/random/uuid
         ports:
@@ -52,7 +55,18 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - name: Check migrations, isolation, authorization and tenant lifecycle
+      - name: Verify routing upgrade, recovery and concurrent sessions on PostgreSQL 16
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          if [[ ! -x /usr/lib/postgresql/16/bin/initdb ]]; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-16
+          fi
+          initdb --version | grep -F ' 16.'
+          python3 -I db/test/routing_gate.py isolated python3 -I db/test/routing_isolated.py
+      - name: Check migrations, isolation, authorization, lifecycle and routing
         env:
           DB_CONTAINER: ${{ job.services.db.id }}
           DB_PORT: ${{ job.services.db.ports[5432] }}
@@ -74,6 +88,10 @@ jobs:
           "${admin[@]}" < db/migrations/004_tenant_name_validation.sql
           "${admin[@]}" < db/migrations/005_owner_invitations.sql
           "${admin[@]}" < db/migrations/006_invitation_delivery_email.sql
+          "${admin[@]}" -c "SET authdock.routing_mode='fresh'" -f - < db/migrations/007_client_routing.sql
+          "${admin[@]}" < db/migrations/008_resolver_row_security.sql
+          "${admin[@]}" < db/routing_roles.sql
+          "${admin[@]}" -c "SET authdock.routing_mode='fresh'" -f - < db/routing.sql
           "${admin[@]}" < db/check.sql
           "${admin[@]}" < db/runtime.sql
           "${admin[@]}" < db/test/tenant_transactions.sql
@@ -98,6 +116,7 @@ jobs:
           admin+=(-v instance_id="$AUTHDOCK_TEST_INSTANCE_ID")
           "${admin[@]}" -f /tmp/authdock-tests/preflight.sql
           "${admin[@]}" -f /tmp/authdock-tests/invitations.sql
+          "${admin[@]}" -f /tmp/authdock-tests/routing_login.sql
           AUTHDOCK_TEST_INVITER_PASSWORD=$(openssl rand -hex 24)
           echo "::add-mask::$AUTHDOCK_TEST_INVITER_PASSWORD"
           printf '%s\n%s\n' "$AUTHDOCK_TEST_INVITER_PASSWORD" "$AUTHDOCK_TEST_INVITER_PASSWORD" | "${admin[@]}" -c '\password authdock_test_inviter'
@@ -110,6 +129,32 @@ jobs:
           AUTHDOCK_TEST_LIFECYCLE_PASSWORD=$(openssl rand -hex 24)
           echo "::add-mask::$AUTHDOCK_TEST_LIFECYCLE_PASSWORD"
           printf '%s\n%s\n' "$AUTHDOCK_TEST_LIFECYCLE_PASSWORD" "$AUTHDOCK_TEST_LIFECYCLE_PASSWORD" | "${admin[@]}" -c '\password authdock_test_lifecycle'
+          router_password=$(openssl rand -hex 24)
+          echo "::add-mask::$router_password"
+          [[ -n "$router_password" && "$router_password" != "$DB_PASSWORD" &&
+             "$router_password" != "$AUTHDOCK_TEST_PROVISIONER_PASSWORD" &&
+             "$router_password" != "$AUTHDOCK_TEST_LIFECYCLE_PASSWORD" &&
+             "$router_password" != "$AUTHDOCK_TEST_INVITER_PASSWORD" ]]
+          printf '%s\n%s\n' "$router_password" "$router_password" | "${admin[@]}" -c '\password authdock_test_router'
+          # Require SCRAM on the client too. Never log captured connection diagnostics.
+          [[ "$("${admin[@]}" -qAt -c 'SHOW password_encryption')" == scram-sha-256 ]]
+          router=(docker exec -i -e PGPASSWORD -e PGREQUIREAUTH=scram-sha-256 -e LC_ALL=C
+                  "$DB_CONTAINER" psql -X -w -qAt -h 127.0.0.1 -U authdock_test_router -d "$DB_NAME"
+                  -v ON_ERROR_STOP=1 -v expected_host=socket -v expected_port=5432
+                  -v instance_id="$AUTHDOCK_TEST_INSTANCE_ID")
+          wrong=$(openssl rand -hex 24)
+          echo "::add-mask::$wrong"
+          if denial=$(PGPASSWORD="$wrong" "${router[@]}" -c 'SELECT 1' 2>&1); then
+            echo "Unexpected router authentication success" >&2
+            exit 1
+          fi
+          [[ "$denial" == *'FATAL:  password authentication failed for user "authdock_test_router"'* ]]
+          unset wrong denial
+          gate=(python3 -I db/test/routing_gate.py)
+          PGPASSWORD="$router_password" "${gate[@]}" session "${router[@]}" -f /tmp/authdock-tests/router_session.sql
+          unset router_password
+          "${gate[@]}" privileges "${admin[@]}" -qAt -f /tmp/authdock-tests/routing_privileges.sql
+          "${gate[@]}" lifecycle "${admin[@]}" -qAt -f /tmp/authdock-tests/routing.sql
           results="$RUNNER_TEMP/database-tests.log"
           require_passes() {
             if grep -q -- '--- SKIP:' "$results"; then exit 1; fi
