@@ -41,14 +41,14 @@ go run ./cmd/demo
 powershell.exe -NoProfile -File .\db\test\check_lifecycle_credentials.ps1
 ```
 
-`gofmt -l` should print no paths. Run `gofmt -w` on changed handwritten Go files that need formatting. Expect 12 demo decisions and nine opt-in skips offline. Linux CI uses `go test -race -cover ./...`. If your machine cannot run the race detector, run `go test -count=1 -cover ./...` and report the missing race check.
+`gofmt -l` should print no paths. Run `gofmt -w` on changed handwritten Go files that need formatting. Expect 12 demo decisions and ten opt-in skips offline. Linux CI uses `go test -race -cover ./...`. If your machine cannot run the race detector, run `go test -count=1 -cover ./...` and report the missing race check.
 
 ## SQL and integration tests
 
 - Add a new numbered migration in [db/migrations](db/migrations) for a schema change. Preserve applied migrations. Document order, required roles, effects on existing data and how to resume after failure. Check fresh installation and upgrades on isolated synthetic data.
 - Keep role creation, database privileges and test fixtures separate. Preserve forced RLS, least privilege, transaction-local scope and atomic auditing. Never grant extra privileges to make a test pass.
 - Put named queries in [db/queries](db/queries). Keep tenant filters explicit. Check `sqlc compile` and `sqlc diff` before editing. After intentional SQL changes, [regenerate with the pinned version](docs/SETUP.md#7-edit-and-generate-queries), review the diff and include generated changes with their source. Never hand-edit `internal/database/internal/dbgen`.
-- For changes affecting persistence, authorization, privileges or the integration runner, follow [the disposable setup](docs/TESTING.md#tenant-transactions-on-windows-11) through M5.3. Use [repeatable verification](docs/TESTING.md#2-repeatable-verification) on the registered test instance. Check all nine suites, seven invitation scenarios and the three audit checks. No live test may skip in that run.
+- For changes affecting persistence, authorization, privileges or the integration runner, follow [the disposable setup](docs/TESTING.md#tenant-transactions-on-windows-11) through M6.2 and run the [isolated Go routing checks](docs/TESTING.md#go-client-routing-m63). Use [repeatable verification](docs/TESTING.md#2-repeatable-verification) on the registered test instance. Check all ten suites, seven invitation scenarios and the three audit checks. No live test may skip in that run.
 - Keep credentials out of command lines, Git, logs and review material. Use the runner's hidden prompts with distinct passwords. Test data belongs only in an isolated disposable database.
 
 Update the [README](README.md) and affected [architecture](docs/ARCHITECTURE.md), [testing](docs/TESTING.md), [setup](docs/SETUP.md) or [route](docs/ROUTES.md) guides when behavior changes. Keep route status aligned with [OpenAPI](api/authdock.openapi.yaml). Record release-relevant changes under [Unreleased](CHANGELOG.md#unreleased).

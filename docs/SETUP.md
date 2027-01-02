@@ -1,6 +1,6 @@
 # Windows 11 setup
 
-Use Go 1.25 or newer and PostgreSQL 15+ with its command-line tools. These examples use PostgreSQL 18 and Windows PowerShell. Open PowerShell in the project root. The authorization demo and ordinary tests work without a database. The nine live tests skip until explicitly enabled. Start with a fresh PowerShell session without inherited PG, DB or AUTHDOCK_TEST settings.
+Use Go 1.25 or newer and PostgreSQL 15+ with its command-line tools. These examples use PostgreSQL 18 and Windows PowerShell. Open PowerShell in the project root. The authorization demo and ordinary tests work without a database. The ten live tests skip until explicitly enabled. Start with a fresh PowerShell session without inherited PG, DB or AUTHDOCK_TEST settings.
 
 ```powershell
 go version
@@ -234,3 +234,40 @@ Use the verified maintenance connection without any `db/test` file or test accou
 ### Failure recovery
 
 Keep writers and consumers stopped. Close the failed session, inspect actual committed objects, trigger state, grants and history on the verified server, and resolve the failure before retrying. A failed 007 rolls back its DDL and backfill. A later failure leaves earlier commits intact. Verify the closed invoker phase and resume only the first failed step with the original history. After a lost commit acknowledgement inspect state before any retry. If verification fails after activation, disconnect consumers, revoke lookup execution from `authdock_router` and drain connections. Preserve all reservations and triggers. Use a reviewed forward repair and repeat locked reconciliation before reopening. Never drop the registry, reset keys or weaken RLS to recover.
+
+## Internal routing configuration
+
+Only a process that needs discovery calls `config.LoadRouting()` and `database.OpenRouting(ctx, cfg)`. This is explicit opt-in. Neither `cmd/api` nor `cmd/demo` creates an unused routing pool. The probe process still needs only its runtime configuration. Never put the router password into the runtime variable.
+
+| Variable | Default | Validation |
+|---|---|---|
+| `DB_NAME`, `DB_PORT` | Required for routing | Explicit database name and port on IPv4 loopback |
+| `ROUTING_DB_USER` | Required | Dedicated login inheriting only `authdock_router` |
+| `ROUTING_DB_PASSWORD` | Required | Required, nonblank. Use a distinct password for every role |
+| `ROUTING_DB_MAX_CONNS` | 2 | 1–10 |
+| `ROUTING_DB_CONNECT_TIMEOUT` | 3s | Positive, at most 10s |
+| `ROUTING_DB_ACQUIRE_TIMEOUT` | 1s | Positive, at most 10s |
+| `ROUTING_DB_QUERY_TIMEOUT` | 2s | Positive, at most 10s including transaction completion |
+
+Use the existing 008 installation and a separate administrator-provisioned restricted login. No production login is installed here. `authdock_test_router` is reserved for the registered disposable database. The test runner supplies its credential through a hidden prompt. Use a process without any PG-prefixed environment settings, including empty ones. Routing rejects them before pgx parsing. It pins one loopback host, disables fallbacks and TLS certificate loading and suppresses default password-file lookup. The pinned pgx parser can still check for file existence in default TLS locations. The runtime pool remains independent. Local TCP requires SCRAM. Deployment networking and TLS remain separate future work.
+
+The loader rejects a password shared with `DB_PASSWORD` when present. It never requests administrator secrets. The six-role test runner checks all six inputs for uniqueness.
+
+Whole routing configurations, client identifiers, candidates and routes have redacted Go formatting and text/JSON serialization. Accessing and logging a field, an accessor result or SQL parameters directly bypasses this protection. Keep those values out of diagnostics.
+
+The consumer owns the lifetime of the service. Stop accepting new work and drain requests before shutdown. `Close` waits for outstanding connections.
+
+```go
+cfg, err := config.LoadRouting()
+if err != nil {
+    return err
+}
+router, err := database.OpenRouting(ctx, cfg)
+if err != nil {
+    return err
+}
+defer router.Close()
+// Inject router into the consumer here. Close after callers drain.
+```
+
+Opening a router validates configuration and checks a physical connection before returning. Failure closes any partially opened pool. With default limits, a process using both pools could need 5 runtime plus 2 routing connections. Multiply by replicas and allow room for other credentials and maintenance. The current probe process still uses only its runtime pool. A registered routing test uses one connection.

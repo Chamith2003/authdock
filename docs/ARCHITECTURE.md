@@ -276,7 +276,7 @@ See [Windows installation, tests and manual checks](TESTING.md#initial-owner-inv
 
 [ADR 0001 — Trusted client-to-tenant routing](adr/0001-trusted-client-routing.md) was accepted on 2027-01-01. The alpha has no routing function, routing login or discovery endpoint.
 
-M6.2 implements the database portion on this branch. [Migration 007](../db/migrations/007_client_routing.sql) creates one private relation outside tenant RLS. An unscoped caller cannot initially see `public.clients`. The registry supplies the first candidate without adding a public table policy. Its entire payload is two columns.
+M6.2 implemented the database portion. [Migration 007](../db/migrations/007_client_routing.sql) creates one private relation outside tenant RLS. An unscoped caller cannot initially see `public.clients`. The registry supplies the first candidate without adding a public table policy. Its entire payload is two columns.
 
 | Column | Invariant |
 |---|---|
@@ -306,7 +306,29 @@ Definer functions borrow their restricted owner's privileges only during executi
 
 One final statement rechecks the key and tenant together, joins the app by tenant and ID and requires both enabled flags and active tenant status under the existing forced policies. Only `tenant_id` and `app_id` can come back. The keys constrain the answer to at most one row. The function changes a setting, so it is VOLATILE. Use fresh READ COMMITTED transactions on the primary. A concurrent change may commit just after that snapshot. Fresh reads see the change. Re-enabling one record leaves independent blocks in force.
 
-The public UUID can be copied and the executor can probe individual keys. A route supplies no proof of identity or permission. Future protected effects must recheck live eligibility and authority while serializing with conflicting writers as specified in [ADR 0001](adr/0001-trusted-client-routing.md#transactions-and-concurrency). M6.3 will validate canonical lowercase UUID text in Go and use a dedicated pool. M6.4 will exercise the combined service, lifecycle and security boundaries. No authentication flow or endpoint exists here.
+The public UUID can be copied and the executor can probe individual keys. A route supplies no proof of identity or permission. Future protected effects must recheck live eligibility and authority while serializing with conflicting writers as specified in [ADR 0001](adr/0001-trusted-client-routing.md#transactions-and-concurrency). M6.4 will exercise the combined service, lifecycle and security boundaries. No authentication flow or endpoint exists here.
+
+### Go routing boundary
+
+The [service](../internal/routing/service.go) owns the `Lookup` interface. Its `Resolve(ctx, clientID)` method takes no tenant hint, application override or identity. It accepts exactly 36 ASCII bytes in lowercase hyphenated UUID form, with any version and a nonzero value. It rejects aliases before storage. Only this package binds the validated client and returned IDs into a route. A zero route is invalid. Keep identifiers, credentials and database diagnostics out of logs.
+
+The [adapter](../internal/database/routing.go) acquires from its private [routing pool](../internal/database/routing_pool.go). Each checkout verifies the login, membership, privileges, primary server, migration 008 function settings and empty tenant scope. A failed check discards the connection. This adds a catalog round trip per checkout. The existing transaction helper now accepts either a pool or an already acquired connection so waiting and executing have independent budgets. A fresh READ COMMITTED transaction calls [one sqlc query](../db/queries/routing.sql) on that connection. It uses no tenant transaction or table lookup before discovery.
+
+The checkout query admits one direct executor membership across all grantors. On PostgreSQL 16+ the grant must inherit without SET or ADMIN. PostgreSQL 15 has no separate SET option. The group itself cannot assume another role. The query checks enabled and forced RLS on clients, applications and tenants, the private registry's separate ACL model, and the resolver owner's exact column grants. It rejects table grants in the application schemas, including MAINTAIN where available, by inspecting the ACLs. The only exception for the disposable router is a read of three marker columns.
+
+The checkout check observes a snapshot. An installation administrator still verifies policy expressions, resolver and trigger bodies, trusted owners, default grants, access outside the application schemas, trigger behavior, registry history and reconciliation. A change after checkout can affect the next statement. The database remains responsible for enforcing its grants. Future protected actions must revalidate eligibility at the point of use.
+
+`LIMIT 2` lets us distinguish zero, one and too many rows. Generated code closes rows and reports scan and iteration errors. Only a successful commit permits interpretation of a result. The adapter releases the connection before returning to the service. Rollback uses the existing independent five-second cleanup budget. A canceled operation may discard its socket. Future work must verify eligibility and permissions anew before a protected effect.
+
+| Outcome | Safe result |
+|---|---|
+| Invalid input | `ErrInvalidClient`, zero repository calls |
+| No eligible row | `ErrUnroutable`, same for unknown, retired, disabled or suspended |
+| Duplicate or invalid returned IDs | `ErrRoutingIntegrity` |
+| Storage, privilege or commit failure | `ErrRoutingUnavailable` |
+| Caller or local deadline, cancellation | `context.DeadlineExceeded` or `context.Canceled`, comparable with `errors.Is` |
+
+Startup verification shares the connection budget. Later catalog checks share the acquisition budget. Query time includes transaction begin and commit. An earlier caller deadline wins. These deadlines bound client work. The independent rollback budget, asynchronous driver cleanup and draining during shutdown can extend elapsed time. A caller waiting on a full pool can reach its acquisition deadline during shutdown. Stop admitting work and let consumers drain before calling `Close`. Repeated closure is safe. Benchmarking checkout validation and evaluating a server-side statement timeout remain future work. The API probes and demo have no routing dependency. See [configuration](SETUP.md#internal-routing-configuration) and [test boundaries](TESTING.md#go-client-routing-m63).
 
 ## Current limits and future design constraints
 

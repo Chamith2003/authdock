@@ -22,7 +22,7 @@ go test -count=1 ./...
 go run ./cmd/demo
 ```
 
-Expect `12/12 checks passed`. A `PASS` with `false` means the policy correctly denied access. The ordinary test run skips nine opt-in database suites.
+Expect `12/12 checks passed`. A `PASS` with `false` means the policy correctly denied access. The ordinary test run skips ten opt-in database suites.
 
 ## What runs today
 
@@ -32,7 +32,7 @@ Expect `12/12 checks passed`. A `PASS` with `false` means the policy correctly d
 | Tenant data | Pooled connections, transaction-local tenant context, forced row-level security (RLS) and sqlc queries |
 | Application authorization | Tenant-scoped application lookup and fresh permission resolution using account, application and membership state |
 | Internal platform services | Create, look up, rename, suspend and reactivate tenants. Issue, inspect, revoke and reissue initial owner invitations. Commit audited changes atomically. |
-| PostgreSQL client routing on this branch | Reserve client UUIDs, maintain bindings and resolve an eligible tenant and application through an execute-only lookup. No Go or HTTP caller yet. |
+| Internal client routing | Reserve client UUIDs, maintain bindings and resolve an eligible tenant and application through an execute-only lookup. The Go service validates the public ID before lookup. There is no HTTP handler. |
 
 The platform services run through injected dependencies in tests. They have no operator login or public management routes. The demo uses in-memory fixtures.
 
@@ -85,7 +85,7 @@ For integration work, use a separate disposable `authdock_tx_test` database with
 
 The [first alpha](CHANGELOG.md) covers M1–M5. The [OpenAPI contract](api/authdock.openapi.yaml) has its own version `0.3.0`. Of 34 operations, only the two probes run. All 32 operations under the planned `/v1` API are design work. See the [route index](docs/ROUTES.md).
 
-**M6.2 · PostgreSQL client routing** — [ADR 0001](docs/adr/0001-trusted-client-routing.md) records the accepted design. [Migrations 007–008 and activation](docs/SETUP.md#8-install-postgresql-client-routing) implement its database portion after the published alpha. The lookup returns a point-in-time route. It proves no identity or permission. M6.3 will add the Go boundary and M6.4 will verify the integrated behavior.
+**M6.3 · Go client routing** — [ADR 0001](docs/adr/0001-trusted-client-routing.md) records the accepted design. [Migrations 007–008 and activation](docs/SETUP.md#8-install-postgresql-client-routing) implement its database portion after the published alpha. The lookup returns a point-in-time route. It proves no identity or permission. The [Go service](internal/routing/service.go) uses a [separate verified pool](docs/SETUP.md#internal-routing-configuration). Run the [isolated Go routing tests](docs/TESTING.md#go-client-routing-m63) to exercise this boundary.
 
 Future work includes application and client management, owner acceptance and registration, role administration, authentication, OAuth 2.0, OpenID Connect and tenant-local SSO. Real invitation delivery, container deployment and AWS infrastructure are outside this alpha. Use synthetic data only.
 
