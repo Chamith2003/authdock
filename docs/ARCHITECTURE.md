@@ -229,7 +229,7 @@ The database credential can call both functions for a chosen UUID and assert the
 
 **Suspension affects fresh M4 decisions.** The existing [grant query](../db/queries/authorization.sql) and access service recheck tenant status. After suspension commits, a fresh decision denies the member. After reactivation, the next authorization check still evaluates the account, application, membership and remaining grants. Reactivation preserves independent revocations and disabled records. An earlier principal or in-flight snapshot can still carry the old permissions. There is no token invalidation, session revocation or tenant-side audit integration here. The planned OpenAPI status operation includes additional responsibilities and remains disabled. No list, rename or administrative route is exposed.
 
-Follow the [Windows upgrade and verification steps](TESTING.md#tenant-lifecycle-on-windows-11) on the disposable database. Preserve installed migrations and explicitly register the test database once. Keep the instance UUID for `run_lifecycle.ps1 -InstanceId`. Complete the [invitation setup](TESTING.md#initial-owner-invitations-m53) before running the combined suite. The runner verifies the administrator endpoint and all four restricted logins before seeding any records. Each run uses isolated baseline, concurrency and revocation tenants with 7, 12 and 2 lifecycle events respectively. M5.1 checks three separate creation events.
+Follow the [Windows upgrade and verification steps](TESTING.md#tenant-lifecycle-on-windows-11) on the disposable database. Preserve installed migrations and explicitly register the test database once. Keep the instance UUID for `run_lifecycle.ps1 -Port $port -InstanceId $instance`. Complete the [invitation setup](TESTING.md#initial-owner-invitations-m53) and [routing setup](TESTING.md#postgresql-client-routing-m62) before running the combined suite. The runner verifies the administrator endpoint and all five restricted logins before seeding any records. Each run uses isolated baseline, concurrency and revocation tenants with 7, 12 and 2 lifecycle events respectively. M5.1 checks three separate creation events.
 
 ## Initial tenant owner invitations (M5.3)
 
@@ -276,7 +276,37 @@ See [Windows installation, tests and manual checks](TESTING.md#initial-owner-inv
 
 [ADR 0001 — Trusted client-to-tenant routing](adr/0001-trusted-client-routing.md) was accepted on 2027-01-01. The alpha has no routing function, routing login or discovery endpoint.
 
-The existing client table is tenant-scoped. The design uses a private mapping to find a candidate tenant before login. A restricted function then checks the client, application and tenant under existing RLS policies. A route carries only identifiers. Protected operations must recheck eligibility, establish the user's identity where required and authorize the specific action.
+M6.2 implements the database portion on this branch. [Migration 007](../db/migrations/007_client_routing.sql) creates one private relation outside tenant RLS. An unscoped caller cannot initially see `public.clients`. The registry supplies the first candidate without adding a public table policy. Its entire payload is two columns.
+
+| Column | Invariant |
+|---|---|
+| `client_id` | The primary key is a unique, non-null UUID with a B-tree index for point reads and concurrent uniqueness checks. A check rejects zero. There is no default because the key comes from the client. |
+| `tenant_id` | A check rejects zero. A non-null value references `public.tenants(id)` with `ON DELETE RESTRICT`. SQL permits NULL here to represent a retired key without retaining a tenant. |
+
+The existing client, application and tenant primary keys support the final joins. No additional status or tenant index is needed for a client lookup. There are no copies of enabled flags, credentials, redirect URIs or permissions.
+
+### Who can do what
+
+The [cluster roles](../db/routing_roles.sql) cannot log in. The [activation transaction](../db/routing.sql) transfers ownership with temporary schema CREATE, revokes CREATE, enables three definers and verifies the installation before granting execution. All functions start as invokers with PUBLIC execution revoked in the creation transaction. Each pins `search_path` to `pg_catalog, pg_temp` and qualifies its tables.
+
+| Principal | Function and final mode | Permitted work |
+|---|---|---|
+| `authdock_routing_owner` | `resolve_client(uuid)`, definer | Read both registry columns, client ID, tenant, app and enabled, application tenant, ID and enabled, tenant ID and status |
+| `authdock_routing_writer` | `register_client()`, definer | Insert only the two binding columns after a client insert |
+| `authdock_routing_maintainer` | `maintain_client()`, definer | Read the pair and update only its tenant column after client deletion. Verify the pair and immutable IDs on every client update. |
+| Installer | `guard_reservation()`, invoker | Check OLD and NEW without borrowing installer privileges. Reject deletion, reassignment, revival, key changes and truncation of either table. |
+| `authdock_router` | Executor | Routing schema usage and lookup execution only. The disposable `authdock_test_router` inherits this group and can read its destination marker. |
+| Runtime and platform capabilities | None in routing | Keep existing grants. No direct client or registry access. |
+
+Definer functions borrow their restricted owner's privileges only during execution. Client writes still require the writer's own authority under forced RLS. Non-deferred row triggers run in that transaction. A failed reservation rolls back insertion. A missing or wrong pair aborts an update or deletion. Disabling a client keeps the binding. Deleting it changes the associated tenant to NULL, leaving a permanent UUID-only tombstone. Even the same application needs a new UUID for a replacement. The installer remains trusted and must protect backups, replication settings and DDL access.
+
+### From public key to scoped read
+
+`routing.resolve_client(uuid)` returns zero rows for NULL, zero, unknown or retired keys. It clears inherited scope on entry with the function's `SET app.tenant_id = ''`. [Migration 008](../db/migrations/008_resolver_row_security.sql) also pins `row_security=on` inside the function. Otherwise a caller with `row_security=off` would get a permission error for a mapped but disabled client and zero rows for an unknown one. Administrative inventory checks still use `off` so a filtered inventory fails. After finding a candidate, it calls `set_config` with the local flag. PostgreSQL [restores the prior setting on return](https://www.postgresql.org/docs/16/sql-createfunction.html), including inside an outer transaction. An empty or missing value means unscoped. Recover a failed transaction before checking the setting.
+
+One final statement rechecks the key and tenant together, joins the app by tenant and ID and requires both enabled flags and active tenant status under the existing forced policies. Only `tenant_id` and `app_id` can come back. The keys constrain the answer to at most one row. The function changes a setting, so it is VOLATILE. Use fresh READ COMMITTED transactions on the primary. A concurrent change may commit just after that snapshot. Fresh reads see the change. Re-enabling one record leaves independent blocks in force.
+
+The public UUID can be copied and the executor can probe individual keys. A route supplies no proof of identity or permission. Future protected effects must recheck live eligibility and authority while serializing with conflicting writers as specified in [ADR 0001](adr/0001-trusted-client-routing.md#transactions-and-concurrency). M6.3 will validate canonical lowercase UUID text in Go and use a dedicated pool. M6.4 will exercise the combined service, lifecycle and security boundaries. No authentication flow or endpoint exists here.
 
 ## Current limits and future design constraints
 

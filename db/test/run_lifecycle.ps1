@@ -1,7 +1,7 @@
 # Run from the repository root in a dedicated powershell.exe -NoProfile process.
 param(
     [Parameter(Mandatory)][guid]$InstanceId,
-    [ValidateRange(1,65535)][int]$Port = 55432,
+    [Parameter(Mandatory)][ValidateRange(1,65535)][int]$Port,
     [switch]$GeneratedCoverage
 )
 
@@ -50,10 +50,10 @@ function Invoke-DatabaseTests([string[]]$Options, [string[]]$Required, [switch]$
 $passwords = @()
 $adminPassword = $null
 try {
-    foreach ($role in 'authdock_runtime','authdock_test_provisioner','authdock_test_lifecycle','authdock_test_inviter','postgres') {
+    foreach ($role in 'authdock_runtime','authdock_test_provisioner','authdock_test_lifecycle','authdock_test_inviter','authdock_test_router','postgres') {
         $passwords += Read-Host "Password for $role" -AsSecureString
     }
-    $adminPassword = $passwords[4]
+    $adminPassword = $passwords[5]
     # Keep plaintext comparisons local to this invocation and release them
     # before launching any subprocess. Passwords remain SecureStrings here.
     & {
@@ -62,7 +62,7 @@ try {
             foreach ($secret in $passwords) {
                 $value = [System.Net.NetworkCredential]::new('', $secret).Password
                 if ([string]::IsNullOrWhiteSpace($value)) { throw 'Missing database password.' }
-                if (!$distinct.Add($value)) { throw 'All five database roles require different passwords.' }
+                if (!$distinct.Add($value)) { throw 'All six database roles require different passwords.' }
             }
         } finally {
             $distinct.Clear()
@@ -71,6 +71,16 @@ try {
     }
     Write-Output "Lifecycle run ID = $runID"
     Invoke-TestAdmin -f db/test/preflight.sql
+    try {
+        $env:PGPASSWORD = [System.Net.NetworkCredential]::new('', $passwords[4]).Password
+        $router = "host=127.0.0.1 hostaddr=127.0.0.1 port=$Port user=authdock_test_router dbname=authdock_tx_test connect_timeout=5"
+        $session = & psql.exe -X -w -qAt -d $router -v ON_ERROR_STOP=1 -v expected_host=127.0.0.1 `
+            -v "expected_port=$Port" -v "instance_id=$InstanceId" -f db/test/router_session.sql
+        if ($LASTEXITCODE -or ($session -join '') -cne 'PASS router session') { throw 'Router session failed.' }
+        Write-Output $session
+    } finally {
+        Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+    }
 
     if (!$GeneratedCoverage) {
         $packages = & go.exe list ./... | Where-Object { $_ -notmatch '/internal/database$' }
@@ -84,6 +94,12 @@ try {
     $env:AUTHDOCK_TEST_RUN_ID = $runID
     $env:AUTHDOCK_TEST_LIFECYCLE = '1'
     Invoke-DatabaseTests -Options @('-run','^TestLifecycleDestination$') -Required @('LifecycleDestination')
+    foreach ($check in 'privileges','lifecycle') {
+        $file = if ($check -eq 'privileges') { 'routing_privileges' } else { 'routing' }
+        $result = Invoke-TestAdmin -qAt -f "db/test/$file.sql"
+        if (($result -join '') -cne "PASS routing $check") { throw "Missing routing $check verification." }
+        Write-Output $result
+    }
     Invoke-TestAdmin -f db/test/invitation_privileges.sql
     Invoke-TestAdmin -f db/test/lifecycle_fixture.sql -f db/test/invitation_fixture.sql
 
