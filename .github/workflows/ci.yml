@@ -65,7 +65,8 @@ jobs:
             sudo apt-get install -y postgresql-16
           fi
           initdb --version | grep -F ' 16.'
-          python3 -I db/test/routing_gate.py isolated python3 -I db/test/routing_isolated.py
+          python3 -I db/test/routing_gate.py isolated
+          python3 -I db/test/routing_gate.py go
       - name: Check migrations, isolation, authorization, lifecycle and routing
         env:
           DB_CONTAINER: ${{ job.services.db.id }}
@@ -152,18 +153,23 @@ jobs:
           unset wrong denial
           gate=(python3 -I db/test/routing_gate.py)
           PGPASSWORD="$router_password" "${gate[@]}" session "${router[@]}" -f /tmp/authdock-tests/router_session.sql
-          unset router_password
           "${gate[@]}" privileges "${admin[@]}" -qAt -f /tmp/authdock-tests/routing_privileges.sql
           "${gate[@]}" lifecycle "${admin[@]}" -qAt -f /tmp/authdock-tests/routing.sql
           results="$RUNNER_TEMP/database-tests.log"
           require_passes() {
-            if grep -q -- '--- SKIP:' "$results"; then exit 1; fi
+            if grep -Eq -- '--- (SKIP|FAIL):' "$results"; then exit 1; fi
+            [[ $(grep -cx 'PASS' "$results") == 1 ]] || exit 1
+            [[ $(grep -Ec '^ok[[:space:]]+[^[:space:]]+/internal/database[[:space:]]' "$results") == 1 ]] || exit 1
             for name in "$@"; do
-              grep -q "^[[:space:]]*--- PASS: Test$name " "$results" || exit 1
+              [[ $(grep -c "^[[:space:]]*--- PASS: Test$name " "$results") == 1 ]] || exit 1
             done
           }
           database_tests() (
             export DB_PASSWORD AUTHDOCK_TEST_PROVISIONER_PASSWORD AUTHDOCK_TEST_LIFECYCLE_PASSWORD AUTHDOCK_TEST_INVITER_PASSWORD
+            if [[ $# == 0 ]]; then
+              export AUTHDOCK_TEST_ROUTING=1 ROUTING_DB_USER=authdock_test_router ROUTING_DB_MAX_CONNS=1
+              export ROUTING_DB_PASSWORD="$router_password"
+            fi
             go test -count=1 -race -cover -v "$@" ./internal/database
           )
           database_tests -run '^TestLifecycleDestination$' | tee "$results"
@@ -172,11 +178,13 @@ jobs:
           "${admin[@]}" -f /tmp/authdock-tests/lifecycle_fixture.sql
           "${admin[@]}" -f /tmp/authdock-tests/invitation_fixture.sql
           database_tests | tee "$results"
+          unset router_password
           require_passes PostgresConnectivity TenantTransactions ApplicationRepository Authorization Provisioning \
             LifecycleDestination Lifecycle Lifecycle/serialized_transitions LifecycleRevocation \
             OwnerInvitations OwnerInvitations/authority,_isolation_and_audit_rollback OwnerInvitations/owner_and_expiry \
             OwnerInvitations/competing_operations OwnerInvitations/suspension_and_cleanup \
-            OwnerInvitations/expiry_under_lock OwnerInvitations/expiry_during_suspension OwnerInvitations/ordered_conflicts
+            OwnerInvitations/expiry_under_lock OwnerInvitations/expiry_during_suspension OwnerInvitations/ordered_conflicts \
+            Routing Routing/identity Routing/acquisition Routing/shutdown
           restore_grant() { "${admin[@]}" -v grant_step=restore -f /tmp/authdock-tests/lifecycle_grant.sql; }
           trap restore_grant EXIT
           "${admin[@]}" -v grant_step=revoke -f /tmp/authdock-tests/lifecycle_grant.sql

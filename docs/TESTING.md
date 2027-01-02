@@ -213,7 +213,7 @@ go test -count=1 -v -cover ./...
 go run ./cmd/demo
 ```
 
-Without opt-in flags, expect nine skipped live tests and 12/12 demo checks. Platform unit tests use injected decisions. They cover audience confusion, a missing or malformed operator, absent permission, an unavailable authorizer, input boundaries, normalization and cancellation. The route test expects HTTP 404 for `POST /v1/tenants`.
+Without opt-in flags, expect ten skipped live tests and 12/12 demo checks. Platform unit tests use injected decisions. They cover audience confusion, a missing or malformed operator, absent permission, an unavailable authorizer, input boundaries, normalization and cancellation. The route test expects HTTP 404 for `POST /v1/tenants`.
 
 ### 2. Apply the upgrade once
 
@@ -336,7 +336,7 @@ psql @adminArgs -f db/migrations/004_tenant_name_validation.sql
 if ($LASTEXITCODE) { throw 'Migration 004 failed. Review existing tenant names before retrying.' }
 ```
 
-**Register once** after verifying the cluster, database, permissions and migration. This is an explicit opt-in. The normal runner never creates a marker. Save the instance UUID printed after commit separately from the per-execution run ID. When a marker exists, skip registration. Recover its UUID only from the previously verified database using `psql @adminArgs -Atc 'SELECT id FROM authdock_test.instance'`.
+**Register once** after verifying the cluster, database, permissions and migration. This is an explicit opt-in. The normal runner never creates a marker. Save the instance UUID printed after commit separately from the per-execution run ID. When a marker exists, skip registration. Use the independently saved registration record. If it is missing, stop and recover the trusted record before any fixture run. Never use a value read from the target as its own expected UUID.
 
 ```powershell
 psql @adminArgs -f db/test/mark_disposable.sql
@@ -350,11 +350,14 @@ Use a dedicated PowerShell window in the repository root. Use the port and direc
 ```powershell
 $ErrorActionPreference = 'Stop'
 $env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
-Get-ChildItem Env: | Where-Object { $_.Name -match '^(PG|DB_|AUTHDOCK_TEST_)' } |
+Get-ChildItem Env: | Where-Object { $_.Name -match '^(PG|DB_|ROUTING_DB_|AUTHDOCK_TEST_)' } |
     ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
 $port = [int](Read-Host 'Verified disposable PostgreSQL port')
 if ($port -lt 1 -or $port -gt 65535) { throw 'Invalid port' }
 $data = (Resolve-Path -LiteralPath (Read-Host 'Existing disposable data directory')).Path
+$instance = [guid]::Empty
+if (![guid]::TryParseExact((Read-Host 'Independently recorded M6.2 instance UUID'), 'D', [ref]$instance) -or
+    $instance -eq [guid]::Empty) { throw 'Missing or invalid registered instance UUID' }
 pg_ctl -D $data status
 $status = $LASTEXITCODE
 if ($status -eq 3) {
@@ -365,9 +368,6 @@ $adminArgs = @('-X','-d',"host=127.0.0.1 hostaddr=127.0.0.1 port=$port dbname=au
     '-v','ON_ERROR_STOP=1','-v',"expected_port=$port",'-v','expected_host=127.0.0.1')
 $directory = psql @adminArgs -qAt -c 'SHOW data_directory'
 if ($LASTEXITCODE -or [IO.Path]::GetFullPath($directory) -ne $data) { throw 'Unexpected server directory' }
-$marker = psql @adminArgs -qAt -c 'SELECT id FROM authdock_test.instance'
-if ($LASTEXITCODE) { throw 'Cannot identify registered instance' }
-$instance = [guid]::Parse($marker)
 $adminArgs += @('-v',"instance_id=$instance")
 psql @adminArgs -f db/test/preflight.sql
 if ($LASTEXITCODE) { throw 'Wrong disposable destination' }
@@ -413,7 +413,7 @@ if ($LASTEXITCODE) { throw 'Generated query coverage failed' }
 
 Enter six distinct passwords in prompt order (runtime, provisioner, lifecycle, inviter, router, postgres). Empty, whitespace-only and duplicate passwords are rejected using case-sensitive comparisons before any external commands. The runner validates the inputs, checks the administrator destination in a read-only transaction and verifies all five restricted connections against the same instance. It pins both libpq host parameters to IPv4 loopback and clears inherited settings including PGHOSTADDR, PGHOST, PGSERVICE, PGSERVICEFILE, PGOPTIONS, PGPASSFILE and PGPASSWORD. Only psql receives the administrator password. Restricted passwords are scoped to the database test commands and removed in finally blocks. Keep the machine trusted because environment variables can be visible to other processes with sufficient privileges.
 
-The [runner](../db/test/run_lifecycle.ps1) checks nine top-level integration tests and required concurrency subtests, repeats the revocation check after the independent administrator commit, and requires the router session and both rollback-only routing checks, the invitation privilege check and three audit scripts before printing a verified run ID. The first execution writes the ignored database profile `coverage.out`. Generated coverage uses a fresh fixture and leaves that profile intact. Repeat the runner for additional verification. Reusing a run ID would reuse mutated fixtures.
+The [runner](../db/test/run_lifecycle.ps1) checks ten top-level integration tests and required concurrency subtests, repeats the revocation check after the independent administrator commit, and requires the router session and both rollback-only routing checks, the invitation privilege check and three audit scripts before printing a verified run ID. The first execution writes the ignored database profile `coverage.out`. Generated coverage uses a fresh fixture and leaves that profile intact. Repeat the runner for additional verification. Reusing a run ID would reuse mutated fixtures.
 
 CI registers only its temporary service and isolated upgrade cluster. The service administrator uses the container socket and the Go tests connect using the published host port. They verify the same UUID and the internal server port 5432. The Windows runner always requires a local TCP marker.
 
@@ -459,7 +459,7 @@ The revocation tenant starts with a committed export grant. Go verifies access a
 
 - A missing marker, wrong instance ID, invalid credential, missing migration or failed connection must stop before seeding. Check the port, cluster, registered UUID and role passwords. Use the administrator's `\password` command only for a role whose password needs changing.
 - Later failures can leave isolated rows for inspection. Use a fresh run ID for retries. After an abrupt interruption during revocation, restore that run's grant with the verified `$adminArgs`, registered `$instance` and interrupted `$runID` using `psql @adminArgs -v "instance_id=$instance" -v "run_id=$runID" -v grant_step=restore -f db/test/lifecycle_grant.sql`. The restoration is idempotent. CI restores the independent M4 cancellation fixture separately.
-- A missing PASS, skipped integration test or missing event fails the runner. Offline tests intentionally skip nine live checks. Keep the administrator out of application tests. Server logs can contain synthetic identifiers from intentionally rejected writes.
+- A missing PASS, skipped integration test or missing event fails the runner. Offline tests intentionally skip ten live checks. Keep the administrator out of application tests. Server logs can contain synthetic identifiers from intentionally rejected writes.
 - These checks cover fresh authorization decisions. Previously resolved principals, tokens and sessions remain outside the check. A lost commit acknowledgement requires trusted reconciliation before any retry. Never replay a write automatically.
 
 ## Initial owner invitations (M5.3)
@@ -474,7 +474,8 @@ Use the project root in a fresh Windows PowerShell window. Verify the data direc
 $env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
 Get-ChildItem Env: | Where-Object { $_.Name -like 'PG*' } | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
 $port = [int](Read-Host 'Verified disposable PostgreSQL port')
-$instance = [guid]::Parse((Read-Host 'Existing disposable instance UUID'))
+$instance = [guid]::ParseExact((Read-Host 'Independently recorded disposable instance UUID'), 'D')
+if ($instance -eq [guid]::Empty) { throw 'Expected a nonzero instance UUID' }
 $adminArgs = @('-X','-d',"host=127.0.0.1 hostaddr=127.0.0.1 port=$port dbname=authdock_tx_test user=postgres connect_timeout=5",
     '-v','ON_ERROR_STOP=1','-v',"expected_port=$port",'-v','expected_host=127.0.0.1','-v',"instance_id=$instance")
 psql @adminArgs -f db/test/preflight.sql -c "SELECT current_database(), inet_server_addr(), inet_server_port(), current_setting('data_directory'), to_regclass('public.one_open_owner_invitation') AS migration_005, (SELECT convalidated AND strpos(pg_get_constraintdef(oid),'A-Za-z0-9')>0 FROM pg_constraint WHERE conrelid='public.action_tokens'::regclass AND conname='action_token_purpose_fields') AS migration_006, to_regclass('authdock_test.invitation_cases') AS test_setup"
@@ -541,7 +542,7 @@ Each invocation uses a new run UUID. Expect the eight M1–M5.2 checks, `TestOwn
 
 Expect 20 invitation events and seven lifecycle actions in these fixtures. With the 21 original lifecycle events and three provisioning events, the combined verification accounts for 51 platform events per run. The data is retained in the disposable database for inspection. The `ordered` fixture ends with one open replacement after its first issuance was revoked. The `wait` fixture retires its first issuance after expiration. The `timeout` fixture has an expired row without a retirement timestamp. An open row alone does not prove usability.
 
-Use the persistent **instance** UUID only for `-InstanceId` and the administrator destination guard. Copy the **run** UUID from the final `Verified run ID =` line of the desired execution. Every call, including generated coverage, has its own run. Previous seven-case runs do not satisfy the new ten-case checks. To find candidate run IDs on the verified instance after closing PowerShell, rebuild `$adminArgs` above and list current-format runs. A matching ID alone does not verify success.
+The existing lifecycle fixture uses each synthetic run UUID as its baseline tenant UUID. This overlap is intentional for audit traceability. Keep these test records separate from real identities. Use the persistent **instance** UUID only for `-InstanceId` and the administrator destination guard. Copy the **run** UUID from the final `Verified run ID =` line of the desired execution. Every call, including generated coverage, has its own run. Previous seven-case runs do not satisfy the new ten-case checks. To find candidate run IDs on the verified instance after closing PowerShell, rebuild `$adminArgs` above and list current-format runs. A matching ID alone does not verify success.
 
 ```powershell
 psql @adminArgs -f db/test/preflight.sql -c "SELECT c.run_id, max(t.created_at) AS created FROM authdock_test.invitation_cases c JOIN public.tenants t ON t.id=c.tenant_id GROUP BY c.run_id HAVING count(*)=10 ORDER BY created DESC LIMIT 10"
@@ -591,7 +592,7 @@ $env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
 Get-Command python, initdb, pg_ctl, psql -ErrorAction Stop
 python -I .\db\test\test_routing_tools.py
 if ($LASTEXITCODE) { throw 'Offline safety or CI gate tests failed' }
-python -I .\db\test\routing_gate.py isolated python -I .\db\test\routing_isolated.py
+python -I .\db\test\routing_gate.py isolated
 if ($LASTEXITCODE) { throw 'Isolated routing checks failed' }
 ```
 
@@ -602,7 +603,7 @@ The harness excludes 5432, 55432 and 55433 and uses a fresh loopback port. It sk
 - Two writers contend for one UUID. The waiter can succeed only after the first rolls back. A lookup during an uncommitted suspension, disablement or retirement sees the previous committed state. A fresh lookup after commit must reject it. `pg_blocking_pids` confirms waits before releasing the blocker or canceling a query. The router checks scope after savepoint recovery, transaction rollback and reuse of the same backend, including a statement deadline. Cancellation and deadline each interrupt the final scoped read while a second session holds the client lock. The harness checks both caller settings after savepoint recovery. It also overlaps application disablement, deletion and re-registration, unrelated tenant writes and a registration blocked during activation.
 
 - Activation rejects an uncorrected resolver, changed ownership and unexpected triggers. The harness reconstructs the activated 007 configuration on its disposable database by removing the pin, then applies 008 twice and compares identities, grants, mappings and tombstones. Both caller RLS settings exercise the routing matrix. Batch tests check retirement and rollback on a reserved key.
-- CI uses SCRAM on TCP, checks wrong-password rejection and requires a successful restricted session. The [verification gate](../db/test/routing_gate.py) checks producer exit status and exact output for all seven routing results and the credential test. The [offline tests](../db/test/test_routing_tools.py) exercise missing, skipped, contradictory and failed results.
+- CI uses SCRAM on TCP, checks wrong-password rejection and requires a successful restricted session. The [verification gate](../db/test/routing_gate.py) checks producer exit status and exact output for all seven M6.2 routing results, the isolated Go routing run and the credential test. The [offline tests](../db/test/test_routing_tools.py) exercise missing, skipped, contradictory and failed results.
 
 ### Combined suite on a registered disposable instance
 
@@ -649,6 +650,44 @@ SELECT count(*) FROM routing.resolve_client(:'client');
 ROLLBACK;
 \q
 ```
+
+## Go client routing (M6.3)
+
+Use the repository root, Go 1.25+, Python 3.10+, a race-compatible C compiler and local PostgreSQL 15+ server tools. A routing consumer uses [its own credentials](SETUP.md#internal-routing-configuration). Do not export a router password for these examples.
+
+### Start without a database
+
+```powershell
+go test -count=1 -v -run '^TestResolve$' ./internal/routing
+go test -count=1 -run '^TestRoutingConfig$' ./internal/config
+go test -count=1 -run '^Test(RouteCandidate|RoutingStartup)$' ./internal/database
+```
+
+The [counting fake](../internal/routing/service_test.go) proves malformed selectors never reach the repository. The adapter test checks a missing row, a single row, duplicate results and invalid UUIDs.
+
+### Live tests on an isolated installation
+
+```powershell
+$env:Path = "C:\Program Files\PostgreSQL\18\bin;$env:Path"
+python -I .\db\test\test_routing_tools.py
+if ($LASTEXITCODE) { throw 'Offline harness checks failed' }
+python -I .\db\test\routing_gate.py isolated
+if ($LASTEXITCODE) { throw 'M6.2 isolated verification failed' }
+python -I .\db\test\routing_gate.py go
+if ($LASTEXITCODE) { throw 'M6.3 isolated verification failed' }
+```
+
+Expect four M6.2 markers and `PASS Go routing integration`. Each gate runs a [supervisor](../db/test/routing_isolated.py) that owns a fresh cluster. It sends connection details through a private pipe to a bounded Python worker. The worker checks its destination before setup. The Go binary receives the restricted test login only. SQL operations observe a cooperative 420-second worker budget and their shorter per-operation limits. A stalled worker is terminated after another 35 seconds. Startup and verified cleanup have independent limits. The supervisor verifies directory identities, postmaster information, server address, port and system identifier before stopping PostgreSQL. If startup or shutdown is uncertain it fails and preserves the directory for inspection. A forced termination of the supervisor itself or a host crash still requires manual inspection.
+
+The [Go worker](../db/test/routing_go.py) requires the parent test and eleven subtests, a terminal PASS, all synchronization steps and successful process exit. The additional tests are `parallel`, `competition` and `drain`. They cover simultaneous unrelated tenants blocked in PostgreSQL, cancellation while competing for one connection, and shutdown with both an active lookup and a waiting caller. A successful cross-tenant lookup follows each interruption. Normal lookups require physical backend reuse. Interruptions permit a verified clean replacement.
+
+On this temporary installation only, controlled changes exercise excessive grants, loss of required reads, owner and membership drift, role attributes and forced RLS. Each case requires a separate catalog witness, a successful identity query returning false, rejection through an established pool, restoration and a fresh eligible route. Multiple grantors and SET options apply on PostgreSQL 16+, MAINTAIN on 17+. The isolated suite checks its platform audit count is unchanged. These tests are separate from the registered coverage profiles.
+
+### Repeat on a registered disposable database
+
+Use the [reconnection block](#reuse-a-registered-disposable-cluster) with your recorded port and data directory. Check [migration 008](SETUP.md#upgrade-an-existing-007-installation) and the existing six logins. M6.3 has no database installation step. Run [repeatable verification](#2-repeatable-verification) including both coverage commands. Enter the existing six distinct passwords at the hidden prompts.
+
+The runner scopes the router password to the restricted session and full Go test invocation. It requires the original 17 Go results plus `TestRouting` and its `identity`, `acquisition` and `shutdown` subtests. These use the registered marker, deny direct registry reads, check an unknown ID, hold the only checkout to exercise both wait budgets and close the pool. No M6.3 fixture writes occur on the registered installation. Each complete standard run still contributes 51 platform audit events and receives its own verified run UUID. The isolated suite is required separately for positive and changing routes.
 
 ## Before the first live demonstration
 

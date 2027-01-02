@@ -1,5 +1,8 @@
 """Disposable M6.2 upgrade and multi-session tests. Python 3.10+, local PostgreSQL tools only."""
 
+import runpy
+import json
+import sys
 import os
 from pathlib import Path
 import secrets
@@ -12,10 +15,11 @@ import time
 import uuid
 from contextlib import contextmanager
 
+DEADLINE = None
 DB = "authdock_tx_test"
 ROOT = Path(__file__).resolve().parents[2]
 ENV = {k: v for k, v in os.environ.items()
-       if not k.upper().startswith(("PG", "DB_", "AUTHDOCK_TEST_"))}
+       if not k.upper().startswith(("PG", "DB_", "AUTHDOCK_TEST_", "ROUTING_DB_"))}
 ENV.update(PGCONNECT_TIMEOUT="5", PGOPTIONS="-c statement_timeout=15000 -c idle_in_transaction_session_timeout=30000")
 MIGRATION = r"\i db/migrations/007_client_routing.sql"
 CORRECTION = r"\i db/migrations/008_resolver_row_security.sql"
@@ -41,6 +45,7 @@ class Session:
         self.pending = False
 
     def send(self, sql):
+        remaining(1)
         require(not self.pending, "pending statement")
         self.pending = True
         self.process.stdin.write(sql + "\n\\echo completed\n")
@@ -48,7 +53,7 @@ class Session:
 
     def receive(self, error=None):
         # A blocked or disconnected client must not stall CI indefinitely.
-        timer = threading.Timer(25, self.process.kill)
+        timer = threading.Timer(remaining(25), self.process.kill)
         timer.start()
         rows = []
         try:
@@ -94,41 +99,89 @@ def temporary_port():
     raise RuntimeError("no available temporary port")
 
 
-def cleanup(root, sessions, tool, startup_uncertain=False):
-    data = root / "data"
+def remaining(limit):
+    if DEADLINE is None:
+        return limit
+    left = DEADLINE - time.monotonic()
+    require(left > 0, "routing worker deadline exceeded")
+    return min(limit, left)
+
+
+def identity(session, data, port):
+    require(port not in (5432, 55432, 55433), "reserved port")
+    require(Path(session.query("SHOW data_directory;")).resolve() == data, "wrong cluster")
+    session.expect(f"SELECT inet_server_port()={port} AND inet_server_addr()=inet '127.0.0.1';")
+    return int(session.query("SELECT system_identifier FROM pg_control_system();"))
+
+
+def close_sessions(sessions):
     failed = False
     for session in sessions:
         try:
             session.close()
         except Exception:
             failed = True
-    require(root.parent == Path(tempfile.gettempdir()).resolve()
-            and root.name.startswith("authdock-routing-") and root.resolve() == root
-            and data.resolve() == data, "unexpected cleanup path")
-    pid = data / "postmaster.pid"
-    if pid.exists():
-        require(Path(pid.read_text(encoding="utf-8").splitlines()[1]).resolve() == data,
-                "unexpected postmaster directory")
-        tool("pg_ctl", "-D", data, "-m", "fast", "-w", "stop")
-    else:
-        require(not startup_uncertain, "startup incomplete, inspect temporary directory before removal")
-    require(not pid.exists(), "shutdown unconfirmed")
-    shutil.rmtree(root)
     require(not failed, "session cleanup failed")
+
+
+def server_stamp(data, port):
+    lines = (data / "postmaster.pid").read_text(encoding="utf-8").splitlines()
+    require(len(lines) >= 4 and Path(lines[1]).resolve() == data and int(lines[3]) == port
+            and int(lines[0]) > 0, "unexpected postmaster")
+    return int(lines[0]), int(lines[2])
+
+
+class OwnedCluster:
+    """Only the creating supervisor holds the original directory and server identities."""
+
+    def __init__(self):
+        self.root = Path(tempfile.mkdtemp(prefix="authdock-routing-")).resolve()
+        self.data = self.root / "data"
+        self.data.mkdir(mode=0o700)
+        self.original = (self.root.stat(), self.data.stat())
+        self.admin = secrets.token_hex(32)
+        self.port = temporary_port()
+        self.started = False
+        self.stamp = None
+
+    def check_paths(self):
+        require(self.root.parent == Path(tempfile.gettempdir()).resolve()
+                and self.root.name.startswith("authdock-routing-")
+                and self.data == self.root / "data", "unexpected cleanup path")
+        for path, original in zip((self.root, self.data), self.original):
+            require(path.resolve() == path and os.path.samestat(path.stat(), original),
+                    "unverified temporary directory")
+
+    def cleanup(self, tool):
+        self.check_paths()
+        pid = self.data / "postmaster.pid"
+        if self.started:
+            require(self.stamp is not None and pid.exists(), "startup or shutdown unconfirmed")
+            require(server_stamp(self.data, self.port) == self.stamp, "postmaster changed")
+            probe = Session(self.port, self.admin, "postgres", "postgres")
+            try:
+                require(identity(probe, self.data, self.port) == self.system, "cluster changed")
+            finally:
+                probe.close()
+            self.check_paths()
+            require(server_stamp(self.data, self.port) == self.stamp, "postmaster changed")
+            tool("pg_ctl", "-D", self.data, "-m", "fast", "-w", "stop")
+            tool("pg_ctl", "-D", self.data, "status", expected=3)
+        self.check_paths()
+        require(not pid.exists(), "shutdown unconfirmed")
+        shutil.rmtree(self.root)
 
 
 @contextmanager
 def cluster():
-    root = Path(tempfile.mkdtemp(prefix="authdock-routing-")).resolve()
-    data = root / "data"
-    admin = secrets.token_hex(32)
+    owner = OwnedCluster()
+    data, port, admin = owner.data, owner.port, owner.admin
     sessions = []
-    startup_uncertain = False
 
-    def tool(*args):
+    def tool(*args, expected=0):
         result = subprocess.run(args, env=ENV, timeout=75, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-        require(result.returncode == 0, f"{args[0]} failed")
+        require(result.returncode == expected, f"{args[0]} failed")
 
     def connect(user="postgres", password=admin, database=DB):
         session = Session(port, password, user, database)
@@ -136,26 +189,79 @@ def cluster():
         return session
 
     try:
-        password_file = root / "init"
+        password_file = owner.root / "init"
         password_file.write_text(admin, encoding="ascii")
-        tool("initdb", "-D", data, "-U", "postgres", "-E", "UTF8", "--locale=C", "--no-sync",
-             "--auth=scram-sha-256", f"--pwfile={password_file}")
-        password_file.unlink()
+        try:
+            tool("initdb", "-D", data, "-U", "postgres", "-E", "UTF8", "--locale=C", "--no-sync",
+                 "--auth=scram-sha-256", f"--pwfile={password_file}")
+        finally:
+            password_file.unlink(missing_ok=True)
         with (data / "postgresql.conf").open("a", encoding="ascii") as settings:
             settings.write("\nunix_socket_directories = ''\nlog_statement = 'none'\n"
                            "log_min_error_statement = 'panic'\n")
-        port = temporary_port()
-        startup_uncertain = True
-        tool("pg_ctl", "-D", data, "-l", root / "server.log", "-w", "start",
+        owner.check_paths()
+        owner.started = True
+        tool("pg_ctl", "-D", data, "-l", owner.root / "server.log", "-w", "start",
              "-o", f"-h 127.0.0.1 -p {port}")
-        startup_uncertain = False
         bootstrap = connect(database="postgres")
-        require(Path(bootstrap.query("SHOW data_directory;")).resolve() == data, "wrong cluster")
-        bootstrap.expect(f"SELECT inet_server_port()={port} AND inet_server_addr()=inet '127.0.0.1';")
+        owner.system = identity(bootstrap, data, port)
+        owner.stamp = server_stamp(data, port)
         bootstrap.query(f"CREATE DATABASE {DB};")
         yield connect, admin
     finally:
-        cleanup(root, sessions, tool, startup_uncertain)
+        try:
+            close_sessions(sessions)
+        finally:
+            try:
+                owner.cleanup(tool)
+            except Exception:
+                raise RuntimeError(f"cleanup unconfirmed, inspect temporary directory {owner.root.name}") from None
+
+
+@contextmanager
+def worker_sessions():
+    # Private pipe from the supervisor. The worker has no stop/delete capability here.
+    global DEADLINE
+    path, port, system, admin, DEADLINE = json.loads(sys.stdin.readline())
+    data = Path(path)
+    require(data.parent.parent == Path(tempfile.gettempdir()).resolve()
+            and data.parent.name.startswith("authdock-routing-") and data.name == "data"
+            and data.resolve() == data and port not in (5432, 55432, 55433), "invalid worker target")
+    sessions = []
+
+    def connect(user="postgres", password=admin, database=DB):
+        session = Session(port, password, user, database)
+        sessions.append(session)
+        if user == "postgres":
+            require(identity(session, data, port) == system, "worker cluster mismatch")
+        return session
+
+    try:
+        yield connect, admin, data.parent
+    finally:
+        close_sessions(sessions)
+
+
+def supervise(producer, budget=420, grace=35):
+    # Never put the server-owning process under the worker's kill timer.
+    with cluster() as (connect, admin):
+        probe = connect()
+        data = Path(probe.query("SHOW data_directory;")).resolve()
+        port = int(probe.query("SHOW port;"))
+        system = identity(probe, data, port)
+        deadline = time.monotonic() + budget
+        request = json.dumps([str(data), port, system, admin, deadline]) + "\n"
+        try:
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-c",
+                 "import runpy,sys; runpy.run_path(sys.argv[1])['worker']()", str(producer)],
+                input=request, env=ENV, cwd=ROOT, text=True, errors="replace",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=budget + grace)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("routing worker exceeded hard deadline") from None
+        require(time.monotonic() < deadline, "routing worker exceeded cooperative deadline")
+        require(result.returncode == 0, "routing worker failed")
+    return result.stdout
 
 
 def blocked(observer, waiter, holder):
@@ -442,12 +548,15 @@ def concurrency(connect, admin, password):
     print("PASS routing cancellation")
 
 
-if __name__ == "__main__":
-    with cluster() as (open_session, admin_password):
+def worker():
+    with worker_sessions() as (open_session, admin_password, _):
         administrator = upgrade(open_session)
         print("PASS routing upgrade")
         secret = secrets.token_hex(32)
         require(secret != admin_password, "duplicate credential")
         administrator.query(f"ALTER ROLE {ROUTER} PASSWORD '{secret}';")
         concurrency(open_session, administrator, secret)
-    print("PASS routing cleanup")
+
+
+if __name__ == "__main__":
+    runpy.run_path(str(Path(__file__).with_name("routing_gate.py")))["run_cluster"]("isolated")

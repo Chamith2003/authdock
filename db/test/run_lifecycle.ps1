@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 if ($InstanceId -eq [guid]::Empty) { throw 'A registered disposable instance ID is required.' }
 # Scrub inherited libpq/pgx settings, including services, hostaddr, options,
 # passfiles and administrator passwords. Do not pass integration flags to unit tests.
-Get-ChildItem Env: | Where-Object { $_.Name -match '^(PG|AUTHDOCK_TEST_|DB_)' } |
+Get-ChildItem Env: | Where-Object { $_.Name -match '^(PG|AUTHDOCK_TEST_|DB_|ROUTING_DB_)' } |
     ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
 $runID = [guid]::NewGuid().ToString()
 $adminArgs = @('-X', '-w', '-d',
@@ -30,6 +30,9 @@ function Invoke-TestAdmin {
 function Invoke-DatabaseTests([string[]]$Options, [string[]]$Required, [switch]$WithoutProvisioner) {
     try {
         $env:DB_PASSWORD = [System.Net.NetworkCredential]::new('', $passwords[0]).Password
+        if ($env:AUTHDOCK_TEST_ROUTING -eq '1' -and !$WithoutProvisioner) {
+            $env:ROUTING_DB_PASSWORD = [System.Net.NetworkCredential]::new('', $passwords[4]).Password
+        }
         if (!$WithoutProvisioner) {
             $env:AUTHDOCK_TEST_PROVISIONER_PASSWORD = [System.Net.NetworkCredential]::new('', $passwords[1]).Password
             $env:AUTHDOCK_TEST_INVITER_PASSWORD = [System.Net.NetworkCredential]::new('', $passwords[3]).Password
@@ -37,12 +40,18 @@ function Invoke-DatabaseTests([string[]]$Options, [string[]]$Required, [switch]$
         $env:AUTHDOCK_TEST_LIFECYCLE_PASSWORD = [System.Net.NetworkCredential]::new('', $passwords[2]).Password
         & go.exe test -count=1 -v -race -ldflags=-linkmode=external @Options ./internal/database |
             Tee-Object -Variable results
-        if ($LASTEXITCODE -or ($results -match '--- SKIP:')) { throw 'Tests failed or skipped.' }
+        if ($LASTEXITCODE -or ($results -match '--- (SKIP|FAIL):') -or
+            @($results -cmatch '^PASS$').Count -ne 1 -or
+            @($results -cmatch '^ok\s+\S+/internal/database\s').Count -ne 1) {
+            throw 'Tests failed, skipped or incomplete.'
+        }
         foreach ($test in $Required) {
-            if (!($results -match "^\s*--- PASS: Test$test ")) { throw "Missing PASS for Test$test" }
+            if (@($results -cmatch "^\s*--- PASS: Test$test ").Count -ne 1) {
+                throw "Expected exactly one PASS for Test$test"
+            }
         }
     } finally {
-        Remove-Item Env:DB_PASSWORD, Env:AUTHDOCK_TEST_PROVISIONER_PASSWORD,
+        Remove-Item Env:ROUTING_DB_PASSWORD, Env:DB_PASSWORD, Env:AUTHDOCK_TEST_PROVISIONER_PASSWORD,
             Env:AUTHDOCK_TEST_LIFECYCLE_PASSWORD, Env:AUTHDOCK_TEST_INVITER_PASSWORD -ErrorAction SilentlyContinue
     }
 }
@@ -108,6 +117,9 @@ try {
     $env:AUTHDOCK_TEST_AUTHORIZATION = '1'
     $env:AUTHDOCK_TEST_PROVISIONING = '1'
     $env:AUTHDOCK_TEST_INVITATIONS = '1'
+    $env:AUTHDOCK_TEST_ROUTING = '1'
+    $env:ROUTING_DB_USER = 'authdock_test_router'
+    $env:ROUTING_DB_MAX_CONNS = '1'
     $coverage = @('-coverprofile=coverage.out')
     if ($GeneratedCoverage) { $coverage = @('-coverpkg=./internal/database/internal/dbgen') }
     Invoke-DatabaseTests -Options $coverage -Required @('PostgresConnectivity','TenantTransactions',
@@ -116,7 +128,8 @@ try {
         'OwnerInvitations/authority,_isolation_and_audit_rollback','OwnerInvitations/owner_and_expiry',
         'OwnerInvitations/competing_operations','OwnerInvitations/suspension_and_cleanup',
         'OwnerInvitations/expiry_under_lock','OwnerInvitations/expiry_during_suspension',
-        'OwnerInvitations/ordered_conflicts')
+        'OwnerInvitations/ordered_conflicts',
+        'Routing','Routing/identity','Routing/acquisition','Routing/shutdown')
 
     try {
         Invoke-TestAdmin -v grant_step=revoke -f db/test/lifecycle_grant.sql
@@ -130,6 +143,6 @@ try {
 } finally {
     foreach ($secret in $passwords) { $secret.Dispose() }
     $passwords = $adminPassword = $null
-    Get-ChildItem Env: | Where-Object { $_.Name -match '^(PG|AUTHDOCK_TEST_|DB_)' } |
+    Get-ChildItem Env: | Where-Object { $_.Name -match '^(PG|AUTHDOCK_TEST_|DB_|ROUTING_DB_)' } |
         ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
 }

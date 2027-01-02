@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Internal client discovery
+
+- Added an internal Go service for strict client UUID validation and point-in-time discovery through the PostgreSQL resolver created in migration 007 and hardened in 008. The new pool is opt-in. HTTP routes and probe credentials stay unchanged.
+
 ### Proposed v0.1.0-alpha.1 — Multi-Tenant IAM Backend Foundation
 
 This entry tracks the first development alpha while it is under review.

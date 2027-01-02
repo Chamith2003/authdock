@@ -7,15 +7,20 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Expose only query methods. The runner owns the transaction lifecycle.
 type transactionQueries struct{ DBTX }
 
+// Both a pool and an already acquired connection can begin a transaction.
+// Routing acquires separately so waiting for capacity has its own deadline.
+type transactionStarter interface {
+	Begin(context.Context) (pgx.Tx, error)
+}
+
 // runTransaction handles the shared lifecycle only. TenantTx supplies a
 // verified scope, while platform creation binds a fresh UUID in PostgreSQL.
-func runTransaction(ctx context.Context, pool *pgxpool.Pool, fn func(context.Context, DBTX) error) (err error) {
+func runTransaction(ctx context.Context, pool transactionStarter, fn func(context.Context, DBTX) error) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

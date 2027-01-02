@@ -6,8 +6,10 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import time
+import shutil
 import unittest
-from unittest.mock import Mock, mock_open, patch
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 GATE = HERE / "routing_gate.py"
@@ -18,7 +20,7 @@ harness = runpy.run_path(str(HERE / "routing_isolated.py"))
 class EvidenceTests(unittest.TestCase):
     def test_missing_skipped_contradictory_and_failed(self):
         groups = gate["EXPECTED"]
-        self.assertEqual(sum(map(len, groups.values())), 8)
+        self.assertEqual(sum(map(len, groups.values())), 9)
         for name, markers in groups.items():
             output = "\n".join(markers)
             with self.subTest(name=name), contextlib.redirect_stdout(io.StringIO()):
@@ -29,6 +31,28 @@ class EvidenceTests(unittest.TestCase):
                     for bad in ("", "SKIP " + marker, marker + "\nSKIP " + marker):
                         with self.subTest(marker=marker, replacement=bad), self.assertRaises(SystemExit):
                             gate["verify"](name, 0, output.replace(marker, bad))
+
+    def test_isolated_go_evidence(self):
+        go = runpy.run_path(str(HERE / "routing_go.py"))
+        names = ["TestRouting"] + ["TestRouting/" + name for name in go["CASES"]]
+        self.assertEqual(len(names), 12)
+        passes = ["--- PASS: " + name + " (0.01s)" for name in names]
+
+        def verify(lines, status=0, complete=True):
+            results = go["GoResults"]()
+            for line in lines:
+                results.accept(line)
+            results.verify(status, complete)
+
+        good = passes + ["PASS"]
+        verify(good)
+        for lines in ([], passes, good[1:], [passes[0]] + good, good + ["PASS"],
+                      ["--- SKIP: TestRouting"] + good, ["--- FAIL: TestRouting"] + good):
+            with self.assertRaises(RuntimeError):
+                verify(lines)
+        for status, complete in ((1, True), (0, False)):
+            with self.assertRaises(RuntimeError):
+                verify(good, status, complete)
 
     def test_real_producer_exit_and_stderr(self):
         producer = "print('PASS router session')"
@@ -52,70 +76,81 @@ class ClusterTests(unittest.TestCase):
             harness["temporary_port"]()
 
     def setUp(self):
-        self.root = Path(tempfile.gettempdir()).resolve() / "authdock-routing-mock"
+        self.owner = harness["OwnedCluster"]()
+        self.addCleanup(shutil.rmtree, self.owner.root, ignore_errors=True)
+        self.scope = harness["supervise"].__globals__
 
-    @patch("shutil.rmtree")
-    @patch.object(Path, "exists", return_value=False)
-    def test_close_all_sessions(self, exists, remove):
+    def test_close_all_sessions(self):
         first, last = Mock(), Mock()
-        first.close.side_effect = OSError()
+        first.close.side_effect = RuntimeError()
         with self.assertRaisesRegex(RuntimeError, "session cleanup"):
-            harness["cleanup"](self.root, [first, last], Mock())
+            harness["close_sessions"]([first, last])
         last.close.assert_called_once()
-        remove.assert_called_once_with(self.root)
 
-    @patch("shutil.rmtree")
-    @patch.object(Path, "exists", return_value=True)
-    def test_refuse_unverified_stop_and_live_removal(self, exists, remove):
-        tool = Mock(side_effect=RuntimeError("shutdown failed"))
-        with patch.object(Path, "read_text", return_value="1\nunrelated\n"):
-            with self.assertRaisesRegex(RuntimeError, "postmaster"):
-                harness["cleanup"](self.root, [], tool)
-        tool.assert_not_called()
-        with patch.object(Path, "read_text", return_value=f"1\n{self.root / 'data'}\n"):
-            with self.assertRaisesRegex(RuntimeError, "shutdown failed"):
-                harness["cleanup"](self.root, [], tool)
-        with self.assertRaisesRegex(RuntimeError, "cleanup path"):
-            harness["cleanup"](self.root.parent / "other", [], tool)
-        remove.assert_not_called()
+    def test_unverified_directory(self):
+        self.owner.original = self.owner.original[::-1]
+        with self.assertRaisesRegex(RuntimeError, "unverified"):
+            self.owner.cleanup(Mock())
+        self.assertTrue(self.owner.data.exists())
 
-    @patch("shutil.rmtree")
-    @patch.object(Path, "exists", return_value=False)
-    def test_uncertain_start_does_not_remove(self, exists, remove):
-        with self.assertRaisesRegex(RuntimeError, "startup incomplete"):
-            harness["cleanup"](self.root, [], Mock(), startup_uncertain=True)
-        remove.assert_not_called()
+    def test_interrupted_start_preserved(self):
+        with patch.dict(self.scope, OwnedCluster=lambda: self.owner), patch("subprocess.run") as run:
+            run.side_effect = [Mock(returncode=0), Mock(returncode=1)]
+            with self.assertRaisesRegex(RuntimeError, "cleanup unconfirmed"):
+                with harness["cluster"]():
+                    self.fail("unexpected startup")
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(self.owner.data.exists())
 
-    @patch("shutil.rmtree")
-    @patch("tempfile.mkdtemp")
-    @patch.object(Path, "write_text")
-    @patch.object(Path, "unlink")
-    @patch.object(Path, "open", new_callable=mock_open)
-    @patch.object(Path, "exists", return_value=False)
-    @patch("subprocess.run")
-    def test_server_start_failure(self, run, exists, opened, unlink, write, make, remove):
-        make.return_value = str(self.root)
-        run.side_effect = [Mock(returncode=0), Mock(returncode=1)]
-        with self.assertRaisesRegex(RuntimeError, "startup incomplete"):
-            with harness["cluster"]():
-                self.fail("unexpected startup")
-        self.assertEqual(run.call_count, 2)
-        remove.assert_not_called()
+    def test_init_failure_never_passes(self):
+        with patch.dict(self.scope, OwnedCluster=lambda: self.owner), patch("subprocess.run") as run:
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(RuntimeError, "initdb failed"):
+                with harness["cluster"]():
+                    self.fail("unexpected startup")
+            self.assertFalse(self.owner.root.exists())
 
-    @patch("shutil.rmtree")
-    @patch("tempfile.mkdtemp")
-    @patch.object(Path, "write_text")
-    @patch.object(Path, "exists", return_value=False)
-    @patch("subprocess.run")
-    def test_init_failure_never_passes(self, run, exists, write, make, remove):
-        make.return_value = str(self.root)
-        run.return_value.returncode = 1
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), self.assertRaisesRegex(RuntimeError, "initdb failed"):
-            with harness["cluster"]():
-                self.fail("unexpected cluster")
-        self.assertEqual(out.getvalue(), "")
-        remove.assert_called_once_with(self.root)
+    def test_identity_stop_and_shutdown_proof(self):
+        owner = self.owner
+        owner.started, owner.system, owner.stamp = True, 17, (1, 2)
+        pid = owner.data / "postmaster.pid"
+        pid.write_text(f"1\n{owner.data}\n2\n{owner.port}\n", encoding="utf-8")
+        stop = Mock()
+        with patch.dict(self.scope, Session=Mock(), identity=Mock(return_value=23)):
+            with self.assertRaisesRegex(RuntimeError, "cluster changed"):
+                owner.cleanup(stop)
+            stop.assert_not_called()
+        with patch.dict(self.scope, Session=Mock(), identity=Mock(return_value=17)):
+            with self.assertRaisesRegex(RuntimeError, "shutdown unconfirmed"):
+                owner.cleanup(stop)
+            self.assertTrue(owner.root.exists())
+            stop.side_effect = lambda *args, **kwargs: pid.unlink(missing_ok=True)
+            owner.cleanup(stop)
+            self.assertFalse(owner.root.exists())
+
+    def test_deadline(self):
+        with patch.dict(self.scope, DEADLINE=time.monotonic() - 1):
+            with self.assertRaisesRegex(RuntimeError, "deadline"):
+                harness["remaining"](25)
+
+    def test_supervisor_survives_timeout_and_abnormal_exit(self):
+        for program in ("import time; time.sleep(10)", "raise SystemExit(2)"):
+            cleanup = Mock()
+
+            @contextlib.contextmanager
+            def fake_cluster():
+                try:
+                    yield Mock(return_value=Mock(query=Mock(return_value="49158"))), "synthetic"
+                finally:
+                    cleanup()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                script = Path(tmp) / "test_worker.py"
+                script.write_text("def worker():\n    " + program + "\n", encoding="utf-8")
+                with patch.dict(self.scope, cluster=fake_cluster, identity=Mock(return_value=1)):
+                    with self.assertRaisesRegex(RuntimeError, "worker"):
+                        harness["supervise"](script, budget=0.5, grace=0.5)
+                cleanup.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ The [HTTP server](../cmd/api/routes.go) implements only `GET /healthz` and `GET 
 
 Internal provisioning, lifecycle and invitation services do not expose HTTP routes. In particular, tenant creation and invitation issuance are separate transactions today. The planned `POST /v1/tenants` combines them. Future handlers must verify the identity, tenant, session, API audience and current privileges. Tenant paths are selectors. OpenID Connect protocol endpoints remain outside this contract.
 
-The accepted [ADR 0001](adr/0001-trusted-client-routing.md) requires future public registration to verify the client binding. A tenant in a URL cannot establish that binding. M6.2 implements [database discovery](ARCHITECTURE.md#accepted-client-routing-design) only. The HTTP contract is unchanged.
+The accepted [ADR 0001](adr/0001-trusted-client-routing.md) requires future public registration to verify the client binding. A tenant in a URL cannot establish that binding. M6.3 adds [internal Go discovery](ARCHITECTURE.md#go-routing-boundary) over the M6.2 database function. The HTTP contract is unchanged.
 
 ## Operations
 
